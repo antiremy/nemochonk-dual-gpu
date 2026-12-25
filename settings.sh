@@ -1,0 +1,27 @@
+# Settings behind the published speeds. Change them here, or set the same name in front of ./run.sh.
+CHATS="${CHATS:-4}"           # chats that run at the same time, together in shared steps. One more waits for a free place.
+CTX="${CTX:-262144}"          # longest chat, in tokens. Card memory is taken only as a chat grows.
+KV="${KV:-q4_0}"              # how the memory of a chat is stored on the card: q4_0 (small) or q8_0 (twice the size, finer)
+TMAX="${TMAX:-512}"           # size of one working piece of a prompt: bigger leaves less room for experts
+RAM_GIB="${RAM_GIB:-36}"      # RAM set aside for experts
+PREFIX_MIB="${PREFIX_MIB:-2048}"     # RAM for stored system prompts
+CHAT_MIB="${CHAT_MIB:-4096}"         # RAM for chats that are not running, so they can go on without being read again
+CHAT_SLOTS="${CHAT_SLOTS:-64}"       # how many of those chats
+CHAT_MIN_TOKENS="${CHAT_MIN_TOKENS:-16}"
+PORT="${PORT:-8080}"
+HOST="${HOST:-127.0.0.1}"     # this computer only. There is no password, so think before opening it to a network.
+EFFORT="${EFFORT:-high}"      # thinking when a request does not say: low, high or max
+
+export NCX_PEER_POOL_DIRECT="${NCX_PEER_POOL_DIRECT:-1}"      # both cards serve experts
+export NCX_PEER_SHRUNK_MTP="${NCX_PEER_SHRUNK_MTP:-1}"
+export NCX_SPEC_SAMPLED="${NCX_SPEC_SAMPLED:-1}"              # guess words ahead also when temperature is above 0
+export NCX_PEER_OVERLAP="${NCX_PEER_OVERLAP:-1}"              # the cards work at the same time
+export NCX_PEER_GDP="${NCX_PEER_GDP:-1}"                      # the second card does part of the recurrent layers
+export NCX_K_HOST="${NCX_K_HOST:-1}"
+export NCX_HEAD2="${NCX_HEAD2:-1}"                            # rough scan first, exact word scores second
+export NCX_HALF="${NCX_HALF:-1}"                              # half of each expert on the first card, the rest read from RAM
+export NCX_WHOLE="${NCX_WHOLE:-200}"                          # the busiest experts that stay whole on the first card
+export NCX_W1_CPU="${NCX_W1_CPU:-8}"                          # processor threads that help with experts that are not on a card
+export NCX_FOLLOW="${NCX_FOLLOW:-12}"                         # the second card's experts follow the chats, up to 12 swaps at a time
+export NCX_MTP_HOT_EXPERTS="${NCX_MTP_HOT_EXPERTS:-512}" NCX_MTP_TOPK="${NCX_MTP_TOPK:-10}"
+export NEMO_TIME_SLOTS="${NEMO_TIME_SLOTS:-0}"                # the older way, chats taking turns. Only for CHATS=1.

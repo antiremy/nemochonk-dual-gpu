@@ -1,0 +1,30 @@
+name: Hardware report
+description: Share the speeds from your computer, good or bad
+title: "Hardware report: "
+labels: [hardware-report]
+body:
+  - type: markdown
+    attributes:
+      value: Run `python3 report.py` with the server running, then paste the file it wrote. Please look through it first. Do not paste logs that show your name, folders or addresses.
+  - type: textarea
+    id: report
+    attributes:
+      label: Report
+      render: json
+    validations:
+      required: true
+  - type: input
+    id: ram
+    attributes:
+      label: RAM type and speed
+      description: The report cannot see this, and it matters for the speed.
+      placeholder: DDR4-3200
+  - type: textarea
+    id: changes
+    attributes:
+      label: Settings you changed
+      placeholder: None, or for example CHATS=2
+  - type: textarea
+    id: notes
+    attributes:
+      label: Problems or notes
