@@ -12,18 +12,20 @@ D="${MODEL_DIR:-$(cat build/model-folder 2>/dev/null || echo "$ROOT/model")}"; F
 FAVOUR="${FAVOUR:-0}"; [ "$FAVOUR" != 1 ] || export NCX_CACHE_BIAS="${NCX_CACHE_BIAS:-0.06}"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
 unset GGML_CUDA_REGISTER_HOST
-export ROOT D F CHATS CTX KV TMAX RAM_GIB PREFIX_MIB CHAT_MIB CHAT_SLOTS CHAT_MIN_TOKENS EFFORT FAVOUR
+EYES=$D/mmproj-Q8_0.gguf; [ "$PICTURES" = 1 ] && [ "$CHATS" -gt 1 ] && [ -f "$EYES" ] || EYES=
+export STRATA_BATCH_DIR="${STRATA_BATCH_DIR:-$ROOT/build/batches}"   # files and answers of the Batch API
+export ROOT D F EYES CHATS CTX KV TMAX RAM_GIB PREFIX_MIB CHAT_MIB CHAT_SLOTS CHAT_MIN_TOKENS EFFORT FAVOUR
 python3 - <<'P'
 import json, os
 e = os.environ
 args = ["--model", e["F"], "--ctx", e["CTX"], "--kv", e["KV"], "--peer-device", "1", "--peer-pool", "--ram-gib", e["RAM_GIB"], "--spec", "1", "--tmax", e["TMAX"],
-        "--dmtp5", e["D"] + "/NemoChonk-Nano-95B-A7B-DMTP5.strata", *(["--parallel", e["CHATS"]] if int(e["CHATS"]) > 1 else []), "--prefix-cache-mib", e["PREFIX_MIB"],
+        "--dmtp5", e["D"] + "/NemoChonk-Nano-95B-A7B-DMTP5.strata", *(["--parallel", e["CHATS"]] if int(e["CHATS"]) > 1 else []), *(["--eyes", e["EYES"]] if e["EYES"] else []), "--prefix-cache-mib", e["PREFIX_MIB"],
         "--conversation-cache-mib", e["CHAT_MIB"], "--conversation-cache-slots", e["CHAT_SLOTS"], "--conversation-cache-min-tokens", e["CHAT_MIN_TOKENS"]]
 json.dump({"arch": "nemochonk", "exe": e["ROOT"] + "/bin/strata-nemochonk", "cwd": e["ROOT"], "model_name": "nemochonk", "log": e["ROOT"] + "/build/engine.log",
-           "tokenizer": e["D"] + "/tokenizer-serve", "reasoning_effort": e["EFFORT"], "args": args}, open("build/run.json", "w"), indent=1)
+           "tokenizer": e["D"] + "/tokenizer-serve", "reasoning_effort": e["EFFORT"], "undeclared_tool_calls": "call", "args": args}, open("build/run.json", "w"), indent=1)
 # what report.py may repeat: numbers only, no folders
-json.dump({"chats": int(e["CHATS"]), "context": int(e["CTX"]), "kv": e["KV"], "tmax": int(e["TMAX"]), "ram_gib": float(e["RAM_GIB"]), "favouring": int(e["FAVOUR"]),
-           **{k[4:].lower(): e[k] for k in ("NCX_HALF", "NCX_WHOLE", "NCX_W1_CPU", "NCX_FOLLOW", "NCX_HEAD2")}}, open("build/settings.json", "w"))
+json.dump({"chats": int(e["CHATS"]), "context": int(e["CTX"]), "kv": e["KV"], "tmax": int(e["TMAX"]), "ram_gib": float(e["RAM_GIB"]), "favouring": int(e["FAVOUR"]), "pictures": int(bool(e["EYES"])),
+           **{k[4:].lower(): e[k] for k in ("NCX_HALF", "NCX_WHOLE", "NCX_W1_CPU", "NCX_W2_CPU", "NCX_FOLLOW", "NCX_HEAD2", "NCX_HEAD_RAM")}}, open("build/settings.json", "w"))
 P
 cd build/strata/terminal
 exec "$ROOT/.venv/bin/python" serve/server.py --engine strata --config "$ROOT/build/run.json" --host "$HOST" --port "$PORT" --tokenizer "$D/tokenizer-serve" --no-api-key

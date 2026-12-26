@@ -8,6 +8,7 @@ PREFIX_MIB="${PREFIX_MIB:-2048}"     # RAM for stored system prompts
 CHAT_MIB="${CHAT_MIB:-4096}"         # RAM for chats that are not running, so they can go on without being read again
 CHAT_SLOTS="${CHAT_SLOTS:-64}"       # how many of those chats
 CHAT_MIN_TOKENS="${CHAT_MIN_TOKENS:-16}"
+PICTURES="${PICTURES:-1}"          # read pictures, if download.sh got the picture file. Needs CHATS=2 or more. 0 leaves them out.
 PORT="${PORT:-8080}"
 HOST="${HOST:-127.0.0.1}"     # this computer only. There is no password, so think before opening it to a network.
 EFFORT="${EFFORT:-high}"      # thinking when a request does not say: low, high or max
@@ -22,6 +23,8 @@ export NCX_HEAD2="${NCX_HEAD2:-1}"                            # rough scan first
 export NCX_HALF="${NCX_HALF:-1}"                              # half of each expert on the first card, the rest read from RAM
 export NCX_WHOLE="${NCX_WHOLE:-200}"                          # the busiest experts that stay whole on the first card
 export NCX_W1_CPU="${NCX_W1_CPU:-8}"                          # processor threads that help with experts that are not on a card
+export NCX_W2_CPU="${NCX_W2_CPU:-8}"                          # processor threads for the second halves that are in RAM. They must give the same bits as the card, or this turns itself off.
+export NCX_HEAD_RAM="${NCX_HEAD_RAM:-1}"                      # the exact word matrix stays in RAM, so more experts fit on the first card
 export NCX_FOLLOW="${NCX_FOLLOW:-12}"                         # the second card's experts follow the chats, up to 12 swaps at a time
 export NCX_MTP_HOT_EXPERTS="${NCX_MTP_HOT_EXPERTS:-512}" NCX_MTP_TOPK="${NCX_MTP_TOPK:-10}"
 export NEMO_TIME_SLOTS="${NEMO_TIME_SLOTS:-0}"                # the older way, chats taking turns. Only for CHATS=1.

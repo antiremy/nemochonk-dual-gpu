@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure the running server and write a hardware report you can share. usage: python3 report.py [--port 8080] [--out reports/NAME.json]
 
-It measures one chat, four chats at the same time (the speed of each chat, never a total) and reading long prompts.
+It measures one chat, four chats at the same time (the speed of each chat, never a total), reading long prompts and reading four prompts that arrive together.
 The report holds speeds, short fingerprints of the test answers, and these hardware facts only: card names, memory, driver, power limit and PCIe link,
 processor name, RAM size, CUDA and Linux version. No computer or user name, address, serial number, folder or chat text is read into it.
 Takes 2 to 5 minutes. Close other programs that use the cards first."""
@@ -22,6 +22,7 @@ TOGETHER = ["Write a Python class for an LRU cache with get, put and delete, the
             "Write a canvas game in plain JavaScript where a ball bounces off a paddle.", "Compare REST and GraphQL for a mobile app and recommend one."]
 WORDS = "river stone lamp orbit maple signal copper window garden pixel anchor velvet function return value table index query server client request response engine memory".split()
 LENGTHS = (1300, 8000, 15500)  # words of the long prompts: about 1,500, 8,700 and 16,800 tokens
+AT_ONCE = 1040  # words of each of the four prompts that arrive together: about 1,200 tokens
 # The answers to ALONE on our computer (220 tokens, temperature 0, standard settings). Other card types may round differently and still be right.
 OURS = ["afdd9099", "9aea638e", "9e642430", "4b95f561"]
 STANDARD = {"kv": "q4_0", "tmax": 512, "favouring": 0}
@@ -112,19 +113,25 @@ def measure(port):
         got = ask(port, text, 260, temperature=0)
         long.append({"prompt_tokens": got["prompt"], "seconds": round(got["first_s"], 2), "tokens_per_second": round(got["reading"]), "codes_found_of_3": sum(c in got["text"] for c in codes)})
         print(f"Reading {got['prompt']} tokens: {got['reading']:.0f} tokens per second", flush=True)
-    return alone, together, long
+    asked = [long_prompt(AT_ONCE) for _ in range(4)]
+    with ThreadPoolExecutor(4) as pool:
+        got = list(pool.map(lambda a: ask(port, a[0], 260, temperature=0), asked))
+    four = {"prompt_tokens_each": round(statistics.mean(g["prompt"] for g in got)), "seconds_until_first_starts": round(min(g["first_s"] for g in got), 2),
+            "seconds_until_last_starts": round(max(g["first_s"] for g in got), 2), "codes_found_of_12": sum(c in g["text"] for g, (_, codes) in zip(got, asked) for c in codes)}
+    print(f"Four prompts of {four['prompt_tokens_each']} tokens at once: the last chat starts after {four['seconds_until_last_starts']} seconds", flush=True)
+    return alone, together, long, four
 
 
-def build(alone, together, long, settings, facts):
+def build(alone, together, long, at_once, settings, facts):
     one, four = (round(statistics.mean(speeds), 1) for speeds in ([r["writing"] for r in alone], [r["whole"] for r in together]))
     reading = long[-1]["tokens_per_second"]
     known = all(settings.get(k) == v for k, v in STANDARD.items())
-    return {"report_version": 2, "date": time.strftime("%Y-%m-%d"), "patch": hashlib.sha256((ROOT / "patches/nemochonk-dual-gpu.patch").read_bytes()).hexdigest()[:16],
+    return {"report_version": 3, "date": time.strftime("%Y-%m-%d"), "patch": hashlib.sha256((ROOT / "patches/nemochonk-dual-gpu.patch").read_bytes()).hexdigest()[:16],
             "settings": settings, "hardware": facts,
             "one_chat": {"tokens_per_second": one, "rating": rating("writing", one), "each": [round(r["writing"], 1) for r in alone], "fingerprints": [r["print"] for r in alone],
                          "same_text_as_ours": sum(r["print"] == o for r, o in zip(alone, OURS)) if known else None},
             "four_chats_each": {"tokens_per_second": four, "rating": rating("writing", four), "each": [round(r["whole"], 1) for r in together]},
-            "reading": {"tokens_per_second": reading, "rating": rating("reading", reading), "prompts": long}}
+            "reading": {"tokens_per_second": reading, "rating": rating("reading", reading), "prompts": long, "four_at_once": at_once}}
 
 
 def main():
@@ -147,7 +154,9 @@ def main():
     print(f"\n{'':30}tokens per second   rating")
     for name, part in (("Writing, 1 chat", "one_chat"), ("Writing, each of 4 chats", "four_chats_each"), ("Reading the longest prompt", "reading")):
         print(f"{name:30}{report[part]['tokens_per_second']:>17}   {report[part]['rating']}")
-    print(f"Hidden codes found: {sum(p['codes_found_of_3'] for p in report['reading']['prompts'])} of {3 * len(LENGTHS)}")
+    at_once = report["reading"]["four_at_once"]
+    print(f"Four prompts at once: the last chat starts after {at_once['seconds_until_last_starts']} seconds")
+    print(f"Hidden codes found: {sum(p['codes_found_of_3'] for p in report['reading']['prompts']) + at_once['codes_found_of_12']} of {3 * len(LENGTHS) + 12}")
     if report["one_chat"]["same_text_as_ours"] is not None:
         print(f"Same text as our computer: {report['one_chat']['same_text_as_ours']} of {len(OURS)}")
     print(f"Saved to {out.name}. Please open it and look before you share it.")
