@@ -121,6 +121,13 @@ To add your computer to the table, open a [hardware report](../../issues/new?tem
 
 The model's weights and their 4-bit format are not changed. Changing `KV` or `TMAX` can change some words, because the sums are rounded differently.
 
+## Fixes
+
+**26 December 2026.** If you installed an earlier copy, run `git pull`, then `setup.sh` again.
+
+- **Wrong words in a single chat.** When one chat was running alone at a normal temperature, the engine could pick a word from the wrong row of scores. Several chats at once, and temperature 0, were not affected.
+- **Engine restart on long chats.** When a chat needed more card memory than was free, the engine stopped and all chats were lost. It now takes the memory back from idle chats first. If that is not enough, only that one chat gets an error or ends early.
+
 ## Limits
 
 - Four busy chats are each much slower than one chat alone. A fifth chat waits for a free place.

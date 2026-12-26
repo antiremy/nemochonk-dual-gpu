@@ -5108,7 +5108,7 @@ index 0561c52..c4c8e80 100644
 +                               int T, int E, int K, float routed_scale, cudaStream_t st);
  }  // namespace ncx
 diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
-index 754d063..0792432 100644
+index 754d063..dcac923 100644
 --- a/engine/src/nemochonk/ncx/ncx_main.cu
 +++ b/engine/src/nemochonk/ncx/ncx_main.cu
 @@ -16,6 +16,7 @@
@@ -6871,7 +6871,7 @@ index 754d063..0792432 100644
      if ((dbg_skip & 2) && n == 1) return;
 -    qlin_f32(lm_head, d_final_h + (size_t)row0 * H, n, d_logits);
 +    const bf16* hx = d_final_h + (size_t)row0 * H;
-+    logit_rows = n;
++    last_logits = n;  // the sampler of a chat that writes alone reads as many rows as were scored
 +    static const float margin = std::getenv("NCX_HEAD2_MARGIN") ? (float)std::atof(std::getenv("NCX_HEAD2_MARGIN")) : 8.0f;
 +    if (head2 == 1 && head2_depth >= 0.0f && n >= 1 && n <= 8) {
 +        ncx::launch_head2_scan(hx, n, VOCAB, d_h2_codes, d_h2_sc, d_logits, d_h2_s, st);
@@ -7490,10 +7490,10 @@ index dc8d029..aa74e34 100644
                             const int32_t* d_dvocab, const uint4* proxy_codes, const __half2* proxy_scales,
 diff --git a/engine/src/nemochonk/ncx/ncx_multi.inc b/engine/src/nemochonk/ncx/ncx_multi.inc
 new file mode 100644
-index 0000000..b7c25c3
+index 0000000..5758098
 --- /dev/null
 +++ b/engine/src/nemochonk/ncx/ncx_multi.inc
-@@ -0,0 +1,1163 @@
+@@ -0,0 +1,1214 @@
 +// ncx_multi.inc - `ncx serve --parallel N`: up to N conversations at once, their rows in ONE pass through the model.
 +// Included by ncx_main.cu after ncx_serve.inc.
 +//
@@ -8192,6 +8192,35 @@ index 0000000..b7c25c3
 +        parked_b += p->total_bytes();
 +        parked.push_back(std::move(p));
 +    };
++    const size_t kv_limit = (size_t)env_num("NCX_KV_LIMIT_MIB", 0) << 20;  // > 0: a conversation may not take more (to test the refusal)
++    auto grow = [&](NcxSeat& s, int tokens, const NcxParkedConv* protect) -> bool {  // the bound seat; false: there is no card memory for it
++        tokens = std::min(tokens, e.max_ctx);
++        if (!e.kv_elastic || e.kv_arena.bytes_needed((size_t)tokens) == 0) return true;
++        if (kv_limit && e.kv_arena.bytes_for((size_t)tokens) > kv_limit) return false;
++        if (e.pp_on) e.pp_end();  // the fast reading mode holds the memory that the experts would give
++        if (e.ensure_kv_for(tokens)) return true;
++        std::vector<NcxSeat*> idle;
++        for (auto& x : seats.v) if (x.get() != &s && !x->req && x->mapped) idle.push_back(x.get());
++        std::sort(idle.begin(), idle.end(), [](const NcxSeat* a, const NcxSeat* b) { return a->idle_since < b->idle_since; });
++        for (NcxSeat* o : idle) {
++            seats.bind(*o);
++            park(*o, protect);
++            if (o->id > 0) { o->live.clear(); o->cks.clear(); seats.unmap(*o); }
++            else {
++                CK(cudaStreamSynchronize(e.st));
++                e.reset();
++                e.mtp.reset_ring(0);
++                o->live.clear();
++                o->cks.clear();
++                e.kv_arena.shrink(64);
++                e.kv_logged = 0;
++            }
++            seats.bind(s);
++            if (e.ensure_kv_for(tokens)) return true;
++        }
++        std::fprintf(stderr, "[seats] no card memory for a conversation of %d tokens\n", tokens);
++        return false;
++    };
 +    auto pin_prefix = [&](NcxSeat& s) {  // the bound seat has read exactly the system prompt
 +        const size_t len = (size_t)e.pos, cap = (size_t)std::max(0, prefix_mib) << 20;
 +        if (!cap || s.live.size() < len) return;
@@ -8279,6 +8308,15 @@ index 0000000..b7c25c3
 +        } else if (best) {
 +            from->used = ++clock;
 +            park(*s, from);
++            if (!grow(*s, (int)best->toks.size() + 64, from)) {
++                std::printf("ERR %d no_card_memory this conversation does not fit beside the others right now\nDONE %d 0 %d 0.00 0.00 cancel 0 0 0 0 0\n", r.rid, r.rid, n);
++                std::fflush(stdout);
++                e.reset();
++                e.mtp.reset_ring(0);
++                s->live.clear();
++                s->cks.clear();
++                return true;
++            }
 +            if (!best->mtp_ok) r.mtp_live = false;
 +            r.have_prev = true;
 +            s->kv_logged = 0;
@@ -8337,6 +8375,11 @@ index 0000000..b7c25c3
 +        int end = n;
 +        if (r.pre_tail > r.o) end = r.pre_tail;
 +        if (r.sys_end > r.o && r.sys_end < end) end = r.sys_end;
++        if (!grow(s, n + 64, nullptr)) {
++            std::printf("ERR %d no_card_memory this conversation does not fit beside the others right now\n", r.rid);
++            finish(s, "cancel");
++            return;
++        }
 +        const int want = others ? std::min(end - r.o, piece) : end - r.o;
 +        const int ppc = e.pp_begin(want, tmax);
 +        const int T = ncx::next_serve_prefill_chunk(r.o, r.o + want, -1, ppc, tmax, e.pp_on, e.Tcap, e.Tmax);
@@ -8397,6 +8440,14 @@ index 0000000..b7c25c3
 +    auto step = [&](std::vector<NcxSeat*>& W) {
 +        if (e.pp_on) e.pp_end();  // before the guesses: they run on the small scratch and the draft layer's own experts
 +        const bool cpu_prev = e.cpu_experts_on;
++        for (size_t i = 0; i < W.size();) {
++            NcxSeat& s = *W[i];
++            seats.bind(s);
++            if (grow(s, e.pos + HIST_SLOTS + 1, nullptr)) { ++i; continue; }
++            finish(s, "length");
++            W.erase(W.begin() + (long)i);
++        }
++        if (W.empty()) return;
 +        e.cpu_experts_on = e.spec_allow_cpu_experts();
 +        std::vector<NcxPlan> plans(W.size());
 +        const double t0 = now_s();
