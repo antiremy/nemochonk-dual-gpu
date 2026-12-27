@@ -8,6 +8,10 @@ PREFIX_MIB="${PREFIX_MIB:-2048}"     # RAM for stored system prompts
 CHAT_MIB="${CHAT_MIB:-4096}"         # RAM for chats that are not running, so they can go on without being read again
 CHAT_SLOTS="${CHAT_SLOTS:-64}"       # how many of those chats
 CHAT_MIN_TOKENS="${CHAT_MIN_TOKENS:-16}"
+SAVE_CHATS_GB="${SAVE_CHATS_GB:-0}"    # more than 0: chats not used for 2 minutes move from RAM to the disk, up to this many GB, and CHAT_MIB is capped at 1024.
+                                       # They come back exactly, also after a restart. The files are NOT encrypted (only your user can read them). See the README.
+SAVE_CHATS_DIR="${SAVE_CHATS_DIR:-}"   # where: build/chats when empty. Use an internal SSD.
+SAVE_KEEP_FREE_GB="${SAVE_KEEP_FREE_GB:-30}"  # never fill the disk further than this
 PICTURES="${PICTURES:-1}"          # read pictures, if download.sh got the picture file. Needs CHATS=2 or more. 0 leaves them out.
 PORT="${PORT:-8080}"
 HOST="${HOST:-127.0.0.1}"     # this computer only. There is no password, so think before opening it to a network.
@@ -24,6 +28,10 @@ export NCX_HALF="${NCX_HALF:-1}"                              # half of each exp
 export NCX_WHOLE="${NCX_WHOLE:-200}"                          # the busiest experts that stay whole on the first card
 export NCX_W1_CPU="${NCX_W1_CPU:-8}"                          # processor threads that help with experts that are not on a card
 export NCX_W2_CPU="${NCX_W2_CPU:-8}"                          # processor threads for the second halves that are in RAM. They must give the same bits as the card, or this turns itself off.
+export NCX_CORES="${NCX_CORES:-1}"                            # processors with fast and slow cores: each helper thread gets a fast core of its own
+export NCX_W1_AHEAD="${NCX_W1_AHEAD:-3072}"                   # bytes the processor reads ahead in an expert
+export NCX_RAM_HUGE="${NCX_RAM_HUGE:-1}"                      # the experts' RAM in 2 MB pages where the system can give them
+export NCX_EMB_FILE="${NCX_EMB_FILE:-1}"                      # the word table is read from the model file: 0.8 GiB less RAM
 export NCX_HEAD_RAM="${NCX_HEAD_RAM:-1}"                      # the exact word matrix stays in RAM, so more experts fit on the first card
 export NCX_FOLLOW="${NCX_FOLLOW:-12}"                         # the second card's experts follow the chats, up to 12 swaps at a time
 export NCX_MTP_HOT_EXPERTS="${NCX_MTP_HOT_EXPERTS:-512}" NCX_MTP_TOPK="${NCX_MTP_TOPK:-10}"

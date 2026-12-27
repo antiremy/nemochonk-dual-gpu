@@ -1,4 +1,5 @@
 diff --git a/engine/src/nemochonk/CMakeLists.txt b/engine/src/nemochonk/CMakeLists.txt
+index 4c2a3f537aea4f18f99c16e8c25298d8af1768ef..8266d689c4e2d32c91c96ee7262c68efdcda0370 100644
 --- a/engine/src/nemochonk/CMakeLists.txt
 +++ b/engine/src/nemochonk/CMakeLists.txt
 @@ -254,7 +254,7 @@ endif()
@@ -39,7 +40,336 @@ diff --git a/engine/src/nemochonk/CMakeLists.txt b/engine/src/nemochonk/CMakeLis
    if(MSVC)
      set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp ncx/ncx_cpu_expert_iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
      set_source_files_properties(ncx/ncx_cpu_expert_avx512.cpp ncx/ncx_cpu_expert_avx512vnni.cpp ncx/ncx_cpu_expert_iq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+diff --git a/engine/src/nemochonk/ncx/ncx_conv_disk.inc b/engine/src/nemochonk/ncx/ncx_conv_disk.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..49255c5096a2be8829011c5f7db57a6e32739f52
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ncx_conv_disk.inc
+@@ -0,0 +1,322 @@
++// ncx_conv_disk.inc - idle conversations on the SSD (NCX_CONV_DIR, NCX_CONV_GB; idea and file layout after Strata PR #10580).
++// A conversation that leaves the RAM cache is written to a file by a thread of its own, and read back when a request continues it. The bytes are the
++// ones the RAM cache holds, so a conversation that comes back is exactly the one that was put away. Pictures are stored by the hash of their file:
++// their numbers inside this process are looked up again when the files are listed. Only files named ncxchat-* are ever touched.
++
++struct NcxDiskChats {
++    struct Entry { std::string path; std::vector<int> toks; std::vector<uint32_t> cks; int prompt_len = 0; uint64_t bytes = 0, stamp = 0; };
++    struct Job { std::shared_ptr<NcxParkedConv> p; Entry e; std::vector<uint8_t> head; std::string err; double s = 0; bool ok = false, done = false; };
++    bool on = false;
++    std::vector<Entry> entries;
++    std::vector<std::shared_ptr<Job>> pending;  // still in RAM: being written
++    size_t pending_b = 0;
++
++    static uint64_t mix(const void* data, size_t n, uint64_t seed) {  // finds damage, not forgery
++        const uint8_t* p = (const uint8_t*)data;
++        uint64_t h = seed ^ (n * 0xC2B2AE3D27D4EB4Full);
++        size_t i = 0;
++        for (; i + 8 <= n; i += 8) { uint64_t w; std::memcpy(&w, p + i, 8); h ^= w * 0x9E3779B185EBCA87ull; h = (h << 31) | (h >> 33); h *= 0xC2B2AE3D27D4EB4Full; }
++        uint64_t t = 0;
++        for (size_t k = 0; i + k < n; ++k) t |= (uint64_t)p[i + k] << (8 * k);
++        h ^= t * 0x165667B19E3779F9ull;
++        h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 32;
++        return h;
++    }
++    ~NcxDiskChats() { stop(); }
++
++    void open(const std::string& dir, double gb, double keep_free_gb, double days, const std::string& identity, NcxPics& pics) {
++        namespace fs = std::filesystem;
++        dir_ = dir; cap_ = (uint64_t)(gb * 1073741824.0); floor_ = (uint64_t)(keep_free_gb * 1073741824.0); id_ = identity; pics_ = &pics;
++        std::error_code ec;
++        fs::create_directories(dir, ec);
++        if (!fs::is_directory(dir, ec) || ::access(dir.c_str(), W_OK) != 0) { std::fprintf(stderr, "[chats] SSD off: cannot write to %s\n", dir.c_str()); return; }
++        fs::permissions(dir, fs::perms::owner_all, ec);
++        std::vector<std::pair<int64_t, Entry>> found;
++        size_t bad = 0;
++        std::vector<fs::path> files;
++        for (const auto& d : fs::directory_iterator(dir, ec)) if (d.path().filename().string().rfind("ncxchat-", 0) == 0) files.push_back(d.path());
++        const auto now = fs::file_time_type::clock::now();
++        for (const auto& f : files) {
++            Entry e;
++            uint64_t plen = 0, h = 0;
++            const auto t = fs::last_write_time(f, ec);
++            const bool late = std::chrono::duration<double>(now - t).count() > days * 86400.0;
++            std::FILE* o = late || f.extension() == ".tmp" ? nullptr : std::fopen(f.c_str(), "rb");
++            const bool ok = o && read_head(o, e, plen, h) && (uint64_t)fs::file_size(f, ec) == (uint64_t)std::ftell(o) + plen + 8;
++            if (o) std::fclose(o);
++            if (!ok) { fs::remove(f, ec); ++bad; continue; }
++            e.path = f.string();
++            e.bytes = (uint64_t)fs::file_size(f, ec);
++            found.emplace_back((int64_t)t.time_since_epoch().count(), std::move(e));
++        }
++        std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
++        for (auto& x : found) { x.second.stamp = ++clock_; entries.push_back(std::move(x.second)); }
++        on = true;
++        th_ = std::thread([this] { work(); });
++        room(0);
++        std::fprintf(stderr, "[chats] SSD on: %s, %zu chats, %.1f of %.1f GiB, %zu old or unusable files removed\n", dir.c_str(), entries.size(), total() / 1073741824.0, gb, bad);
++    }
++    uint64_t total() const { uint64_t t = 0; for (const auto& e : entries) t += e.bytes; return t; }
++    bool has(const std::vector<int>& t) {
++        for (auto& e : entries) if (e.toks == t) { e.stamp = ++clock_; return true; }
++        for (auto& j : pending) if (j->e.toks == t) return true;
++        return false;
++    }
++    // the longest stored state that a request continues, if it has more than min_pc words
++    bool find(const std::vector<int>& ids, size_t min_pc, size_t& idx, size_t& pc) const {
++        bool got = false;
++        for (size_t i = 0; i < entries.size(); ++i) {
++            const size_t l = ncx_lcp(entries[i].toks, ids, entries[i].toks.size());
++            for (uint32_t c : entries[i].cks) if (c <= l && c < ids.size() && c > min_pc && (!got || c > pc)) { idx = i; pc = c; got = true; }
++        }
++        return got;
++    }
++    // would put() take it? (a file is a little larger than what it holds in RAM)
++    bool fits(size_t b, size_t most_waiting) const {
++        std::error_code ec;
++        const auto sp = std::filesystem::space(dir_, ec);
++        const uint64_t f = b + (4u << 20);
++        return on && now_s() - failed_ > 60 && pending_b + b <= most_waiting && f <= cap_ && !ec && sp.available >= floor_ + f;
++    }
++    // hands a conversation to the writing thread; false: it is not kept
++    bool put(std::shared_ptr<NcxParkedConv> p, size_t most_waiting) {
++        const size_t b = p->total_bytes();
++        if (!on || !p->imgs.empty() || pending_b + b > most_waiting) return false;
++        auto j = std::make_shared<Job>();
++        Entry& e = j->e;
++        e.toks = p->toks;
++        e.prompt_len = p->prompt_len;
++        for (const auto& c : p->ckpts) e.cks.push_back((uint32_t)c.toks.size());
++        uint64_t plen = 20 + 16 + p->dsa_kv.size() + p->mtp_ring.size();
++        for (const auto& c : p->ckpts) plen += 17 + c.blob.size() + c.hprev.size() * 2;
++        make_head(j->head, e, plen);
++        e.bytes = j->head.size() + plen + 8;
++        std::error_code ec;
++        const auto sp = std::filesystem::space(dir_, ec);
++        if (e.bytes > cap_ || ec || sp.available < floor_ + e.bytes) {
++            if (now_s() - told_ > 600) { told_ = now_s(); std::fprintf(stderr, "[chats] not written: %.0f MiB, %.1f GiB free on the SSD\n", e.bytes / 1048576.0, sp.available / 1073741824.0); }
++            return false;
++        }
++        char name[80];
++        std::snprintf(name, sizeof name, "/ncxchat-%llx-%d-%llu.bin", (unsigned long long)std::chrono::system_clock::now().time_since_epoch().count(), (int)::getpid(), (unsigned long long)++n_);
++        e.path = dir_ + name;
++        j->p = std::move(p);
++        pending_b += b;
++        pending.push_back(j);
++        { std::lock_guard<std::mutex> lk(mu_); q_.push_back(j); }
++        cv_.notify_one();
++        return true;
++    }
++    // what has been written since: the RAM goes back, older turns of the same conversation and the longest unused files go
++    void poll() {
++        for (size_t i = 0; i < pending.size();) {
++            std::shared_ptr<Job> j = pending[i];
++            { std::lock_guard<std::mutex> lk(mu_); if (!j->done) { ++i; continue; } }
++            pending.erase(pending.begin() + (long)i);
++            pending_b -= j->p->total_bytes();
++            if (j->ok) {
++                Entry& e = j->e;
++                for (size_t k = 0; k < entries.size();) {
++                    const Entry& o = entries[k];
++                    const size_t pl = o.prompt_len > 0 ? (size_t)o.prompt_len : 0;
++                    const bool old = (o.toks.size() <= e.toks.size() && ncx_lcp(o.toks, e.toks, o.toks.size()) == o.toks.size()) ||
++                                     (pl > 0 && pl < e.toks.size() && pl <= o.toks.size() && ncx_lcp(o.toks, e.toks, pl) == pl);
++                    if (old) drop(k); else ++k;
++                }
++                room(e.bytes);
++                e.stamp = ++clock_;
++                entries.push_back(e);
++                std::fprintf(stderr, "[chats] %zu tokens to the SSD: %.0f MiB in %.2f s (%zu chats, %.1f GiB)\n", e.toks.size(), e.bytes / 1048576.0, j->s, entries.size(), total() / 1073741824.0);
++            } else { failed_ = now_s(); std::fprintf(stderr, "[chats] writing failed: %s\n", j->err.c_str()); }
++            { std::lock_guard<std::mutex> lk(mu_); trash_.push_back(std::move(j->p)); }
++            cv_.notify_one();
++        }
++    }
++    std::unique_ptr<NcxParkedConv> load(size_t idx) {
++        Entry& en = entries[idx];
++        std::unique_ptr<NcxParkedConv> p(new NcxParkedConv());
++        std::FILE* f = std::fopen(en.path.c_str(), "rb");
++        Entry hd;
++        uint64_t plen = 0, h = 0, want = 0;
++        bool ok = f && read_head(f, hd, plen, h) && hd.toks == en.toks && hd.cks == en.cks;
++        if (ok) (void)posix_fadvise(fileno(f), 0, 0, POSIX_FADV_SEQUENTIAL);
++        auto rd = [&](void* d, size_t n) {
++            for (size_t o = 0; ok && o < n; o += PIECE) { const size_t k = std::min(PIECE, n - o); ok = std::fread((uint8_t*)d + o, 1, k, f) == k; if (ok) h = mix((uint8_t*)d + o, k, h); }
++        };
++        int32_t sc[5] = {};
++        rd(sc, sizeof sc);
++        p->toks = en.toks;
++        p->prompt_len = en.prompt_len;
++        p->saved_len = sc[0]; p->mtp_mpos = sc[1]; p->mtp_mpos_lo = sc[2]; p->mtp_ring_max = sc[3]; p->mtp_w = sc[4];
++        for (size_t k = 0; ok && k < en.cks.size(); ++k) {
++            uint8_t s[17];
++            rd(s, sizeof s);
++            uint64_t bl = 0, hl = 0;
++            std::memcpy(&bl, s + 1, 8); std::memcpy(&hl, s + 9, 8);
++            if (!ok || bl > plen || hl > plen || en.cks[k] > en.toks.size()) { ok = false; break; }
++            NcxCkpt c;
++            c.mtp_ok = s[0] != 0;
++            c.toks.assign(en.toks.begin(), en.toks.begin() + en.cks[k]);
++            c.blob.resize(bl); rd(c.blob.data(), bl);
++            c.hprev.resize(hl); rd(c.hprev.data(), hl * 2);
++            p->ckpts.push_back(std::move(c));
++        }
++        uint64_t two[2] = {};
++        rd(two, sizeof two);
++        if (two[0] > plen || two[1] > plen) ok = false;
++        if (ok) { p->dsa_kv.resize(two[0]); rd(p->dsa_kv.data(), two[0]); p->mtp_ring.resize(two[1]); rd(p->mtp_ring.data(), two[1]); }
++        ok = ok && std::fread(&want, 1, 8, f) == 8 && want == h && p->saved_len == (int)p->toks.size();
++        if (f) { (void)posix_fadvise(fileno(f), 0, 0, POSIX_FADV_DONTNEED); std::fclose(f); }
++        if (!ok) { std::fprintf(stderr, "[chats] a damaged file was removed; its conversation is read again\n"); drop(idx); return nullptr; }
++        en.stamp = ++clock_;
++        std::error_code ec;
++        std::filesystem::last_write_time(en.path, std::filesystem::file_time_type::clock::now(), ec);
++        return p;
++    }
++    void stop() {  // everything that waits is still written
++        if (!th_.joinable()) return;
++        { std::lock_guard<std::mutex> lk(mu_); end_ = true; }
++        cv_.notify_one();
++        th_.join();
++    }
++
++private:
++    static constexpr size_t PIECE = 8u << 20;
++    std::string dir_, id_;
++    uint64_t cap_ = 0, floor_ = 0, clock_ = 0, n_ = 0;
++    double told_ = -1e9, failed_ = -1e9;
++    NcxPics* pics_ = nullptr;
++    std::thread th_;
++    std::mutex mu_;
++    std::condition_variable cv_;
++    std::deque<std::shared_ptr<Job>> q_;
++    std::vector<std::shared_ptr<NcxParkedConv>> trash_;
++    std::vector<std::string> rm_;
++    bool end_ = false;
++
++    void drop(size_t k) {
++        { std::lock_guard<std::mutex> lk(mu_); rm_.push_back(entries[k].path); }
++        entries.erase(entries.begin() + (long)k);
++        cv_.notify_one();
++    }
++    void room(uint64_t need) {
++        while (!entries.empty() && total() + need > cap_) {
++            size_t k = 0;
++            for (size_t i = 1; i < entries.size(); ++i) if (entries[i].stamp < entries[k].stamp) k = i;
++            drop(k);
++        }
++    }
++    // magic, identity, words, checkpoint lengths, pictures {number, hash, bytes, grid}, payload size
++    void make_head(std::vector<uint8_t>& b, const Entry& e, uint64_t plen) const {
++        auto put = [&](const void* p, size_t n) { b.insert(b.end(), (const uint8_t*)p, (const uint8_t*)p + n); };
++        auto u32 = [&](size_t v) { const uint32_t x = (uint32_t)v; put(&x, 4); };
++        put("NCXCHAT2", 8);
++        u32(id_.size()); put(id_.data(), id_.size());
++        u32(e.toks.size()); put(e.toks.data(), e.toks.size() * 4);
++        u32(e.cks.size()); put(e.cks.data(), e.cks.size() * 4);
++        u32((size_t)e.prompt_len);
++        std::vector<int> k;
++        for (int t : e.toks) { const int q = NcxPics::of(t); if (q >= 0 && std::find(k.begin(), k.end(), q) == k.end()) k.push_back(q); }
++        u32(k.size());
++        for (int q : k) { const NcxPics::Pic& x = pics_->v[(size_t)q]; u32((size_t)q); put(&x.hash, 8); put(&x.bytes, 8); u32((size_t)x.gh); u32((size_t)x.gw); }
++        put(&plen, 8);
++    }
++    // h: of the bytes as they are in the file; the words come back with the picture numbers of this process
++    bool read_head(std::FILE* f, Entry& e, uint64_t& plen, uint64_t& h) const {
++        std::vector<uint8_t> all;
++        auto get = [&](void* p, size_t n) { if (n && std::fread(p, 1, n, f) != n) return false; all.insert(all.end(), (uint8_t*)p, (uint8_t*)p + n); return true; };
++        char m[8];
++        uint32_t n = 0;
++        if (!get(m, 8) || std::memcmp(m, "NCXCHAT2", 8) != 0 || !get(&n, 4) || n != id_.size()) return false;
++        std::string id(n, '\0');
++        if (!get(&id[0], n) || id != id_ || !get(&n, 4) || n == 0 || n > (1u << 24)) return false;
++        e.toks.resize(n);
++        if (!get(e.toks.data(), (size_t)n * 4) || !get(&n, 4) || n == 0 || n > 64) return false;
++        e.cks.resize(n);
++        if (!get(e.cks.data(), (size_t)n * 4) || !get(&e.prompt_len, 4) || !get(&n, 4) || n > 4096) return false;
++        std::map<int, int> to;
++        for (uint32_t i = 0; i < n; ++i) {
++            uint32_t q = 0, gh = 0, gw = 0;
++            NcxPics::Pic x;
++            if (!get(&q, 4) || !get(&x.hash, 8) || !get(&x.bytes, 8) || !get(&gh, 4) || !get(&gw, 4)) return false;
++            x.gh = (int)gh; x.gw = (int)gw;
++            int at = -1;
++            for (size_t k = 0; k < pics_->v.size(); ++k) if (pics_->v[k].hash == x.hash && pics_->v[k].bytes == x.bytes) at = (int)k;
++            if (at < 0) { if (pics_->v.size() >= (size_t)(NcxPics::BASE / NcxPics::ROWS)) return false; at = (int)pics_->v.size(); pics_->v.push_back(std::move(x)); }
++            to[(int)q] = at;
++        }
++        if (!get(&plen, 8)) return false;
++        h = mix(all.data(), all.size(), 1);
++        for (int& t : e.toks) {
++            const int q = NcxPics::of(t);
++            if (q < 0) continue;
++            const auto it = to.find(q);
++            if (it == to.end()) return false;
++            t = NcxPics::BASE + it->second * NcxPics::ROWS + (t - NcxPics::BASE) % NcxPics::ROWS;
++        }
++        return true;
++    }
++    void write(Job& j) const {
++        const double t0 = now_s();
++        const NcxParkedConv& p = *j.p;
++        const std::string tmp = j.e.path + ".tmp";
++        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++        if (fd < 0) { j.err = "cannot create a file"; return; }
++        bool ok = true;
++        size_t since = 0;
++        auto raw = [&](const void* d, size_t n) { for (size_t o = 0; ok && o < n;) { const ssize_t k = ::write(fd, (const uint8_t*)d + o, n - o); if (k > 0) o += (size_t)k; else if (k == 0 || errno != EINTR) ok = false; } };
++        uint64_t h = mix(j.head.data(), j.head.size(), 1);
++        raw(j.head.data(), j.head.size());
++        auto put = [&](const void* d, size_t n) {
++            for (size_t o = 0; ok && o < n; o += PIECE) {
++                const size_t k = std::min(PIECE, n - o);
++                h = mix((const uint8_t*)d + o, k, h);
++                raw((const uint8_t*)d + o, k);
++                if ((since += k) >= (64u << 20)) { since = 0; (void)::fdatasync(fd); (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); }  // no pile of unwritten pages in RAM
++            }
++        };
++        const int32_t sc[5] = {p.saved_len, p.mtp_mpos, p.mtp_mpos_lo, p.mtp_ring_max, p.mtp_w};
++        put(sc, sizeof sc);
++        for (const auto& c : p.ckpts) {
++            uint8_t s[17];
++            const uint64_t bl = c.blob.size(), hl = c.hprev.size();
++            s[0] = c.mtp_ok; std::memcpy(s + 1, &bl, 8); std::memcpy(s + 9, &hl, 8);
++            put(s, sizeof s); put(c.blob.data(), bl); put(c.hprev.data(), hl * 2);
++        }
++        const uint64_t two[2] = {p.dsa_kv.size(), p.mtp_ring.size()};
++        put(two, sizeof two); put(p.dsa_kv.data(), two[0]); put(p.mtp_ring.data(), two[1]);
++        raw(&h, 8);
++        ok = ::fdatasync(fd) == 0 && ok;
++        (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
++        ok = ::close(fd) == 0 && ok;
++        if (!ok || std::rename(tmp.c_str(), j.e.path.c_str()) != 0) { (void)std::remove(tmp.c_str()); j.err = "the SSD did not take it"; return; }
++        j.s = now_s() - t0;
++        j.ok = true;
++    }
++    void work() {
++        // the slow cores of a hybrid processor, at the lowest priority: the fast ones work for the experts
++        int a = 0, b = -1;
++        if (std::FILE* o = std::fopen("/sys/devices/cpu_atom/cpus", "r")) { if (std::fscanf(o, "%d-%d", &a, &b) != 2) b = -1; std::fclose(o); }
++        cpu_set_t m;
++        CPU_ZERO(&m);
++        for (int c = a; c <= b; ++c) CPU_SET(c, &m);
++        if (b >= a) (void)sched_setaffinity(0, sizeof m, &m);
++        (void)::setpriority(PRIO_PROCESS, (id_t)::syscall(SYS_gettid), 19);
++        for (;;) {
++            std::shared_ptr<Job> j;
++            std::vector<std::shared_ptr<NcxParkedConv>> t;
++            std::vector<std::string> r;
++            {
++                std::unique_lock<std::mutex> lk(mu_);
++                cv_.wait(lk, [&] { return end_ || !q_.empty() || !trash_.empty() || !rm_.empty(); });
++                t.swap(trash_);
++                r.swap(rm_);
++                if (!q_.empty()) { j = q_.front(); q_.pop_front(); }
++                else if (end_ && t.empty() && r.empty()) return;
++            }
++            t.clear();
++            for (const auto& x : r) (void)std::remove(x.c_str());
++            if (j) { write(*j); std::lock_guard<std::mutex> lk(mu_); j->done = true; }
++        }
++    }
++};
 diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp b/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp
+index dd050d5090dcd85c92bc5071628c92e583e3b532..c4ac8ce4005b1ed7631090d3248104b2131e41cf 100644
 --- a/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp
 +++ b/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp
 @@ -20,6 +20,8 @@
@@ -137,6 +467,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp b/engine/src/nemochonk/
          I.use_q = true;
      }
 diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2.cpp b/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2.cpp
+index 8c7383d04a769b87568bdec7301bc4bdb26de57d..326a95539cd17305e1164d9ad3735763464ff62a 100644
 --- a/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2.cpp
 +++ b/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2.cpp
 @@ -293,7 +293,8 @@ void rows_s3_m(const Tables& T, const uint8_t* base, size_t rowb, int s0, int ns
@@ -188,6 +519,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2.cpp b/engine/src/nemoc
          return;
      }
 diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2q.cpp b/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2q.cpp
+index 66b602e880a2bfdf51439a8ee03840833c88a316..274a04a911c481263da5a7760671fd3dbbb3cb2e 100644
 --- a/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2q.cpp
 +++ b/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2q.cpp
 @@ -1,11 +1,9 @@
@@ -355,6 +687,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2q.cpp b/engine/src/nemo
  }  // namespace ncx::cpux
 diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2q_rows.inc b/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2q_rows.inc
 new file mode 100644
+index 0000000000000000000000000000000000000000..cbbb8088a3953db535978f0a5916211eafb30c87
 --- /dev/null
 +++ b/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2q_rows.inc
 @@ -0,0 +1,148 @@
@@ -507,6 +840,7 @@ new file mode 100644
 +    rows_dot_avx2(T, code, base, rows, K, r0, nrows, x, out);
 +}
 diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp b/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp
+index c4373d2c2b79316acb0ba355504d79e2523cfec3..fc648e5eca991a58b65e3d8e84734f79337244d1 100644
 --- a/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp
 +++ b/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp
 @@ -125,6 +125,10 @@ void rows_dot_q_avx512vnni(const Tables& T, int code, const uint8_t* base, int r
@@ -521,6 +855,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp b/engine/src/nemoc
                     float* out);
  void rows_dot_avx512(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
 diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert_test.cpp b/engine/src/nemochonk/ncx/ncx_cpu_expert_test.cpp
+index 2f8d14b9b799990eb8de5b673353f6b4ae2edd2d..a9fc09785f5822afb1b8393d46ff370dafee895c 100644
 --- a/engine/src/nemochonk/ncx/ncx_cpu_expert_test.cpp
 +++ b/engine/src/nemochonk/ncx/ncx_cpu_expert_test.cpp
 @@ -132,9 +132,10 @@ void acc_err(Err& e, const float* y, const double* r) {
@@ -573,9 +908,10 @@ diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert_test.cpp b/engine/src/nemoc
              auto jobs = make_jobs(bench_ids, bench_ptr, zb.data(), L, yb.data());
 diff --git a/engine/src/nemochonk/ncx/ncx_cpu_w1x.cpp b/engine/src/nemochonk/ncx/ncx_cpu_w1x.cpp
 new file mode 100644
+index 0000000000000000000000000000000000000000..6c66967ca31dc084b05d43bcea8d7d82e1ffb88f
 --- /dev/null
 +++ b/engine/src/nemochonk/ncx/ncx_cpu_w1x.cpp
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,201 @@
 +// See ncx_cpu_w1x.hpp. Compiled with AVX2 + FMA; the integer dots use AVX-VNNI where the CPU has it.
 +#include "ncx_cpu_w1x.hpp"
 +
@@ -588,12 +924,19 @@ new file mode 100644
 +#include <cstdlib>
 +#include <cstring>
 +#include <thread>
++#if defined(__linux__)
++#include <sched.h>
++#include <cstdio>
++#include <string>
++#endif
 +#include <vector>
 +
 +namespace ncx {
 +namespace {
 +constexpr int ROWS = 4096, WB = 384, SB = 24, ITEM_ROWS = 256, ITEMS = ROWS / ITEM_ROWS;
 +using Clock = std::chrono::steady_clock;
++// NCX_W1_AHEAD: bytes that a first matrix is read ahead. The hardware stops at the end of every 4 kB, a row is only 384 B; 0 = off
++const int PF_AHEAD = []() { const char* v = std::getenv("NCX_W1_AHEAD"); return v ? std::max(0, std::atoi(v)) : 0; }();
 +
 +struct DotVnni {
 +    __attribute__((target("avx2,fma,avxvnni"), always_inline)) static inline __m256i dot(__m256i mag, __m256i sx) { return _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), mag, sx); }
@@ -616,6 +959,7 @@ new file mode 100644
 +    for (int i = 0; i < 6; ++i) xl[i] = _mm256_set1_ps(xsc[i]);                                                                              \
 +    for (int r = r0; r < r1; ++r) {                                                                                                          \
 +        const uint8_t *w = w1 + (size_t)r * WB, *s = w1 + (size_t)ROWS * WB + (size_t)r * SB;                                                \
++        if (PF_AHEAD) for (int j = 0; j < WB; j += 64) _mm_prefetch((const char*)(w + PF_AHEAD + j), _MM_HINT_T0);                           \
 +        __m256 a[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};                                  \
 +        for (int it = 0; it < 3; ++it) {                                                                                                     \
 +            const __m256i e = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(s + it * 8)));                                           \
@@ -737,9 +1081,41 @@ new file mode 100644
 +}
 +}  // namespace ncx
 +
++namespace ncx {
++namespace {
++// NCX_CORES=1, hybrid processors: one fast core for each worker. Left alone, some of them land on the slow cores or two share a fast one, and a layer waits
++// for the last of them. Pairs of (first thread, second thread) of each fast core; empty = not wanted, or all cores are alike.
++std::vector<std::pair<int, int>> fast_cores() {
++    std::vector<std::pair<int, int>> r;
++#if defined(__linux__)
++    const char* v = std::getenv("NCX_CORES");
++    if (!v || std::atoi(v) <= 0) return r;
++    auto line = [](const std::string& f) { std::string s; if (std::FILE* o = std::fopen(f.c_str(), "r")) { char b[256]; if (std::fgets(b, sizeof b, o)) s = b; std::fclose(o); } return s; };
++    int a = 0, b = -1;
++    if (std::sscanf(line("/sys/devices/cpu_core/cpus").c_str(), "%d-%d", &a, &b) != 2) return r;
++    for (int c = a; c <= b; ++c) {
++        int x = -1, y = -1;
++        const std::string s = line("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/thread_siblings_list");
++        const int k = std::sscanf(s.c_str(), "%d%*[-,]%d", &x, &y);
++        if (k >= 1 && x == c) r.push_back({x, k == 2 ? y : x});
++    }
++#endif
++    return r;
++}
++void run_on(const std::vector<int>& cpus) {
++#if defined(__linux__)
++    cpu_set_t m;
++    CPU_ZERO(&m);
++    for (int c : cpus) CPU_SET(c, &m);
++    (void)sched_setaffinity(0, sizeof m, &m);
++#endif
++}
++}  // namespace
++}  // namespace ncx
 +#include "ncx_cpu_w2x.inc"
 diff --git a/engine/src/nemochonk/ncx/ncx_cpu_w1x.hpp b/engine/src/nemochonk/ncx/ncx_cpu_w1x.hpp
 new file mode 100644
+index 0000000000000000000000000000000000000000..5026a7ce8d110de99621eab380fe1ae069492546
 --- /dev/null
 +++ b/engine/src/nemochonk/ncx/ncx_cpu_w1x.hpp
 @@ -0,0 +1,20 @@
@@ -765,6 +1141,7 @@ new file mode 100644
 +}  // namespace ncx
 diff --git a/engine/src/nemochonk/ncx/ncx_cpu_w2x.hpp b/engine/src/nemochonk/ncx/ncx_cpu_w2x.hpp
 new file mode 100644
+index 0000000000000000000000000000000000000000..bea13e306f92dfff4d3d221121949e7168a2b62b
 --- /dev/null
 +++ b/engine/src/nemochonk/ncx/ncx_cpu_w2x.hpp
 @@ -0,0 +1,36 @@
@@ -806,9 +1183,10 @@ new file mode 100644
 +}  // namespace ncx
 diff --git a/engine/src/nemochonk/ncx/ncx_cpu_w2x.inc b/engine/src/nemochonk/ncx/ncx_cpu_w2x.inc
 new file mode 100644
+index 0000000000000000000000000000000000000000..8591d53288c80bee74acd59e2034f29d439d643f
 --- /dev/null
 +++ b/engine/src/nemochonk/ncx/ncx_cpu_w2x.inc
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,251 @@
 +// The second matrix on the CPU, see ncx_cpu_w2x.hpp. Included by ncx_cpu_w1x.cpp.
 +#include "ncx_cpu_w2x.hpp"
 +namespace ncx {
@@ -1023,7 +1401,9 @@ new file mode 100644
 +    if (__builtin_cpu_supports("avxvnni")) p_->rows = rows_vnni;
 +    for (auto& t : p_->taken) t.store(1);
 +    if (const char* s = std::getenv("NCX_W1_SPIN_US")) p_->spin_us = std::max(0, std::atoi(s));
-+    for (int i = 0; i < threads; ++i) p_->th.emplace_back([this] { p_->loop(); });
++    const auto cores = fast_cores();
++    for (int i = 0; i < threads; ++i) p_->th.emplace_back([this, i, cores] { if (i < (int)cores.size()) run_on({cores[(size_t)i].first}); p_->loop(); });
++    if (!cores.empty()) { std::vector<int> o; for (const auto& c : cores) o.push_back(c.second); run_on(o); }  // the caller launches the kernels: a fast core as well, beside a worker
 +}
 +W2Pool::~W2Pool() {
 +    p_->stop.store(true);
@@ -1060,6 +1440,7 @@ new file mode 100644
 +}  // namespace ncx
 diff --git a/engine/src/nemochonk/ncx/ncx_dflash2.inc b/engine/src/nemochonk/ncx/ncx_dflash2.inc
 new file mode 100644
+index 0000000000000000000000000000000000000000..a2e8ed4a6874c2c1a4961adca876a0db1426604e
 --- /dev/null
 +++ b/engine/src/nemochonk/ncx/ncx_dflash2.inc
 @@ -0,0 +1,2410 @@
@@ -2992,7 +3373,7 @@ new file mode 100644
 +            return false;
 +        }
 +        if (emb_inflight && ev_emb_done) { CK(cudaEventSynchronize(ev_emb_done)); emb_inflight = false; }
-+        std::memcpy(h_emb_raw, emb_host.data() + (size_t)d->mask_token * emb_row_bytes, emb_row_bytes);
++        std::memcpy(h_emb_raw, emb_p + (size_t)d->mask_token * emb_row_bytes, emb_row_bytes);
 +        CK(cudaMemcpyAsync(d_emb_raw, h_emb_raw, emb_row_bytes, cudaMemcpyHostToDevice, st));
 +        if (embed_t->code == ncx::C_Q8_0) ncx::launch_q8_align(d_emb_raw, (size_t)H / 256, st);
 +    ncx::launch_decode_bf16(embed_t->code, d_emb_raw, 1, H, embed_t->fwht, d_e8p, d_emb, st);
@@ -3282,7 +3663,7 @@ new file mode 100644
 +
 +    // 1. Decode ONLY the single anchor token embedding (rows 1..B-1 reuse cached d_mask_emb)
 +    if (emb_inflight && ev_emb_done) { CK(cudaEventSynchronize(ev_emb_done)); emb_inflight = false; }
-+    std::memcpy(h_emb_raw, emb_host.data() + (size_t)safe_anchor * emb_row_bytes, emb_row_bytes);
++    std::memcpy(h_emb_raw, emb_p + (size_t)safe_anchor * emb_row_bytes, emb_row_bytes);
 +    CK(cudaMemcpyAsync(d_emb_raw, h_emb_raw, emb_row_bytes, cudaMemcpyHostToDevice, st));
 +    if (ev_emb_done) { CK(cudaEventRecord(ev_emb_done, st)); emb_inflight = true; }
 +    if (embed_t->code == ncx::C_Q8_0) ncx::launch_q8_align(d_emb_raw, (size_t)H / 256, st);
@@ -3474,8 +3855,22 @@ new file mode 100644
 +    d.t_draft += now_s() - t0;
 +}
 diff --git a/engine/src/nemochonk/ncx/ncx_dmtp.inc b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+index 5405366e239c0375a53079f02dad313e40332253..31c0fdc1d2d9a974b7013571455e17a6081b1b54 100644
 --- a/engine/src/nemochonk/ncx/ncx_dmtp.inc
 +++ b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+@@ -221,9 +221,9 @@ bool Engine::load_dmtp(const std::string& path) {
+             if (!pack.pread_all(m.ids32k.data(), oi, 32768 * 4)) return false;
+         } else if (pack.is_gguf) {
+             // Tekken v15 vocabulary ids are frequency-ordered (0..999 control, 1000+ BPE by rank):
+-            // 0..32767 provides the exact top-32K base draft vocabulary for GGUF models.
+-            m.ids32k.resize(32768);
+-            for (int32_t i = 0; i < 32768; ++i) m.ids32k[(size_t)i] = i;
++            // the first PROXY_BASE of them are the base draft vocabulary for GGUF models.
++            m.ids32k.resize((size_t)Mtp::PROXY_BASE);
++            for (int32_t i = 0; i < Mtp::PROXY_BASE; ++i) m.ids32k[(size_t)i] = i;
+         } else {
+             std::fprintf(stderr, "trunk pack has no draft32k_ids_i32\n");
+             return false;
 @@ -437,7 +437,7 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row)
          nc_bf16_linear(cb, d_shortcut, l.down, d_latent, 1, LAT, H, st2);
          ncx::set_gguf_iq_experts(false);
@@ -3504,6 +3899,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_dmtp.inc b/engine/src/nemochonk/ncx/nc
      bf16_linear(d_znorm, l.up, d_routed_out, N, H, LAT);
      qlin(l.sh_w1, d_ffn_in, N, d_shared_inter);
 diff --git a/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh b/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh
+index 2390b44af41f4d2ca854220b130d9e4ef0f25db6..96b14ad1c566e161bc38cf95684747db6671ac37 100644
 --- a/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh
 +++ b/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh
 @@ -591,6 +591,187 @@ __global__ void __launch_bounds__(128, 4) k_mqa_prefill_tc_w4(
@@ -3695,6 +4091,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh b/engine/src/nemochonk
  
  // Portable Whole-Row Prefill MQA (WHOLE_ROW=true, zero split-KV merge launch) for HIP and sm < 80.
 diff --git a/engine/src/nemochonk/ncx/ncx_expert_grouped.inc b/engine/src/nemochonk/ncx/ncx_expert_grouped.inc
+index 94106096bf5f8140befb1d1ef03cff9946f68af8..e162c6421fdc7dbbf40a7ddc390d26c482fcc083 100644
 --- a/engine/src/nemochonk/ncx/ncx_expert_grouped.inc
 +++ b/engine/src/nemochonk/ncx/ncx_expert_grouped.inc
 @@ -337,6 +337,13 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
@@ -3712,6 +4109,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_expert_grouped.inc b/engine/src/nemoch
          int nt = nt_env > 0 ? nt_env : (g_cur_T < 768 ? 2 : 4);  // 4 n-tiles (32 pairs per item): kbench 5090 T=1024 1212 us vs 1684 (2) vs 1752 (8)
          if (g_grouped_i8 >= 2 && nt > 4) nt = 4;  // two planes of 64 pairs would not fit in shared memory
 diff --git a/engine/src/nemochonk/ncx/ncx_expert_grouped_i8.inc b/engine/src/nemochonk/ncx/ncx_expert_grouped_i8.inc
+index 3dffdcdb0c74c84ea3ed885f404623970eae4866..129d4b2cef7807c1987710335d41d3a9394c2590 100644
 --- a/engine/src/nemochonk/ncx/ncx_expert_grouped_i8.inc
 +++ b/engine/src/nemochonk/ncx/ncx_expert_grouped_i8.inc
 @@ -317,6 +317,14 @@ static int g_zq_cap[16] = {};
@@ -4004,6 +4402,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_expert_grouped_i8.inc b/engine/src/nem
 +}
 diff --git a/engine/src/nemochonk/ncx/ncx_eyes.hpp b/engine/src/nemochonk/ncx/ncx_eyes.hpp
 new file mode 100644
+index 0000000000000000000000000000000000000000..7331a20f93542b33fbba8239df8b8f04abbab5fe
 --- /dev/null
 +++ b/engine/src/nemochonk/ncx/ncx_eyes.hpp
 @@ -0,0 +1,44 @@
@@ -4053,6 +4452,7 @@ new file mode 100644
 +bool ncx_image_grid(const std::string& path, int& grid_h, int& grid_w, int max_side = 1540);
 diff --git a/engine/src/nemochonk/ncx/ncx_eyes.inc b/engine/src/nemochonk/ncx/ncx_eyes.inc
 new file mode 100644
+index 0000000000000000000000000000000000000000..adb79de28e9c38fce229dd263d94dcb603d597e2
 --- /dev/null
 +++ b/engine/src/nemochonk/ncx/ncx_eyes.inc
 @@ -0,0 +1,380 @@
@@ -4437,6 +4837,7 @@ new file mode 100644
 +    impl->at = STEPS;
 +}
 diff --git a/engine/src/nemochonk/ncx/ncx_gdp_prefill.cuh b/engine/src/nemochonk/ncx/ncx_gdp_prefill.cuh
+index 3873d68322157d7439c75f7e081c3677dafaedb3..d5597ecf1fe80d2325e55e85ded1a8f0432cd20e 100644
 --- a/engine/src/nemochonk/ncx/ncx_gdp_prefill.cuh
 +++ b/engine/src/nemochonk/ncx/ncx_gdp_prefill.cuh
 @@ -6,6 +6,10 @@
@@ -4869,6 +5270,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_gdp_prefill.cuh b/engine/src/nemochonk
      if (n_layers <= 0 || n_commit <= 0) return;
 diff --git a/engine/src/nemochonk/ncx/ncx_half.cuh b/engine/src/nemochonk/ncx/ncx_half.cuh
 new file mode 100644
+index 0000000000000000000000000000000000000000..ff04b3ef0bfa6e362613d48f2d9148f1b440c26b
 --- /dev/null
 +++ b/engine/src/nemochonk/ncx/ncx_half.cuh
 @@ -0,0 +1,303 @@
@@ -5177,6 +5579,7 @@ new file mode 100644
 +void launch_half_unpack_host(const HalfJob* jobs, int n, cudaStream_t st) { if (n > 0) k_half_unpack_host<<<dim3(128, n), 96, 0, st>>>(jobs); }
 diff --git a/engine/src/nemochonk/ncx/ncx_head2.cuh b/engine/src/nemochonk/ncx/ncx_head2.cuh
 new file mode 100644
+index 0000000000000000000000000000000000000000..c38ee027f886670c8ed6b944bd6a3508862c67af
 --- /dev/null
 +++ b/engine/src/nemochonk/ncx/ncx_head2.cuh
 @@ -0,0 +1,191 @@
@@ -5372,6 +5775,7 @@ new file mode 100644
 +}
 +}  // namespace ncxh2
 diff --git a/engine/src/nemochonk/ncx/ncx_iq_codec.cuh b/engine/src/nemochonk/ncx/ncx_iq_codec.cuh
+index 3e62901316726ec7b7567127e44f98023aa1a987..cf7e1980f64b88b6efc3743c3fea8fb653fa2314 100644
 --- a/engine/src/nemochonk/ncx/ncx_iq_codec.cuh
 +++ b/engine/src/nemochonk/ncx/ncx_iq_codec.cuh
 @@ -241,9 +241,8 @@ __device__ __forceinline__ float iq_sb_dec_dev(int code, const uint8_t* sb, int
@@ -5414,9 +5818,10 @@ diff --git a/engine/src/nemochonk/ncx/ncx_iq_codec.cuh b/engine/src/nemochonk/nc
              for (int k = 0; k < 8; ++k) acc = fmaf(static_cast<float>(qs[k]), xv[k], acc);
              return acc * d;
 diff --git a/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh b/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh
+index ad1555f37d324eb496b48043fd6cb1afb4567061..bd08bfa87fd3823c296adbda263a5d52cfde30de 100644
 --- a/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh
 +++ b/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh
-@@ -136,9 +136,130 @@ __global__ void __launch_bounds__(256) k_gemv_iq_q8(
+@@ -136,9 +136,206 @@ __global__ void __launch_bounds__(256) k_gemv_iq_q8(
      }
  }
  
@@ -5507,6 +5912,78 @@ diff --git a/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh b/engine/src/nemochonk/nc
 +        if (lane == 0) y[(size_t)m * ld_y + col_off + row] = cvt_out<OutT>(v);
 +    }
 +}
++// The same sums as k_gemv_q8_full, row by row. There a block ends after 16 rows and the next one loads the input again: a third of the time the memory waits.
++// Here a grid that fits the card at once goes through all rows; matrices that read the same input are one launch.
++struct Q8Parts { const uint8_t* raw[6]; int beg[7]; int col[6]; int n; };
++template <int MT, int NSB, typename OutT>
++__global__ void __launch_bounds__(512) k_gemv_q8_stream(
++    Q8Parts P, const int8_t* __restrict__ xq, const float2* __restrict__ xd, int K, int ld_y, OutT* __restrict__ y) {
++    const int tid = threadIdx.x, lane = tid & 31;
++    __shared__ __align__(16) uint2 s_xq[MT][NSB * 32];
++    __shared__ float s_xd[MT][NSB * 8];
++    #pragma unroll
++    for (int m = 0; m < MT; ++m) {
++        const uint2* xs = reinterpret_cast<const uint2*>(xq + (size_t)m * K);
++        for (int i = tid; i < NSB * 32; i += 512) s_xq[m][i] = xs[i];
++        for (int i = tid; i < NSB * 8; i += 512) s_xd[m][i] = xd[(size_t)m * (K >> 5) + i].x;
++    }
++    __syncthreads();
++    const int rows = P.beg[P.n], step = gridDim.x * 16;
++    for (int r = blockIdx.x * 16 + (tid >> 5); r < rows; r += step) {
++        int p = 0;
++        while (r >= P.beg[p + 1]) ++p;
++        const int lr = r - P.beg[p];
++        const uint8_t* rowp = P.raw[p] + (size_t)lr * (size_t)NSB * 272u;
++        float acc[MT];
++        #pragma unroll
++        for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
++        #pragma unroll 4
++        for (int u = 0; u < NSB; ++u) {
++            IqLaneW w;
++            iq_decode_lane<DC_Q8_0>(rowp + (size_t)u * 272u, lane, w);
++            #pragma unroll
++            for (int m = 0; m < MT; ++m) {
++                const uint2 x = s_xq[m][u * 32 + lane];
++                int q = __dp4a(w.w0, static_cast<int>(x.x), 0x4B400000);
++                q = __dp4a(w.w1, static_cast<int>(x.y), q);
++                acc[m] += (__uint_as_float(static_cast<uint32_t>(q)) - 12582912.0f) * (w.s0 * s_xd[m][u * 8 + (lane >> 2)]);
++            }
++        }
++        #pragma unroll
++        for (int m = 0; m < MT; ++m) {
++            float v = acc[m];
++            #pragma unroll
++            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++            if (lane == 0) y[(size_t)m * ld_y + P.col[p] + lr] = cvt_out<OutT>(v);
++        }
++    }
++}
++inline int& q8_stream_blocks() {  // NCX_Q8_STREAM: blocks of 16 rows on the card at once; 0 = off
++    static int g = std::getenv("NCX_Q8_STREAM") ? std::atoi(std::getenv("NCX_Q8_STREAM")) : 0;
++    return g;
++}
++template <int NSB, typename OutT>
++inline void launch_q8_stream(const Q8Parts& P, const int8_t* xq, const float2* xd, int M, int K, int ld_y, OutT* y, cudaStream_t st) {
++    const int g = std::min(q8_stream_blocks(), (P.beg[P.n] + 15) / 16);
++    switch (M) {
++        case 3: k_gemv_q8_stream<3, NSB, OutT><<<g, 512, 0, st>>>(P, xq, xd, K, ld_y, y); break;
++        case 4: k_gemv_q8_stream<4, NSB, OutT><<<g, 512, 0, st>>>(P, xq, xd, K, ld_y, y); break;
++        case 5: k_gemv_q8_stream<5, NSB, OutT><<<g, 512, 0, st>>>(P, xq, xd, K, ld_y, y); break;
++        case 6: k_gemv_q8_stream<6, NSB, OutT><<<g, 512, 0, st>>>(P, xq, xd, K, ld_y, y); break;
++        case 7: k_gemv_q8_stream<7, NSB, OutT><<<g, 512, 0, st>>>(P, xq, xd, K, ld_y, y); break;
++        default: k_gemv_q8_stream<8, NSB, OutT><<<g, 512, 0, st>>>(P, xq, xd, K, ld_y, y); break;
++    }
++}
++// several Q8_0 matrices on one prepared input; false: not possible here, nothing launched
++template <typename OutT>
++inline bool q8_parts(const Q8Parts& P, const int8_t* xq, const float2* xd, int M, int K, int ld_y, OutT* y, cudaStream_t st) {
++    if (q8_stream_blocks() <= 0 || M < 3 || M > 8) return false;
++    if (K == 1536)      launch_q8_stream<6, OutT>(P, xq, xd, M, K, ld_y, y, st);
++    else if (K == 3072) launch_q8_stream<12, OutT>(P, xq, xd, M, K, ld_y, y, st);
++    else if (K == 4096) launch_q8_stream<16, OutT>(P, xq, xd, M, K, ld_y, y, st);
++    else return false;
++    return true;
++}
 +template <int NSB, typename OutT>
 +inline void launch_q8_full(const uint8_t* raw, const int8_t* xq, const float2* xd, int M, int N, int K, int ld_y, int col_off, OutT* y, cudaStream_t st) {
 +    const dim3 g((N + 15) / 16), b(512);
@@ -5530,6 +6007,10 @@ diff --git a/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh b/engine/src/nemochonk/nc
                          int M, int N, int K, int ld_y, int col_off, OutT* y, cudaStream_t st) {
 +    if constexpr (CODE == DC_Q8_0) {
 +        static const int whole = std::getenv("NCX_Q8_WHOLE") ? std::atoi(std::getenv("NCX_Q8_WHOLE")) : 2;
++        if (whole >= 2 && M >= 3 && M <= 8 && N < 65536) {
++            const Q8Parts P{{raw}, {0, N}, {col_off}, 1};
++            if (q8_parts<OutT>(P, xq, xd, M, K, ld_y, y, st)) return;
++        }
 +        if (whole >= 2 && M >= 3 && M <= 8 && (K == 1536 || K == 3072 || K == 4096)) {
 +            if (K == 1536)      launch_q8_full<6, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st);
 +            else if (K == 3072) launch_q8_full<12, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st);
@@ -5548,6 +6029,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh b/engine/src/nemochonk/nc
      if (M == 1)      ncpdl::launch(k_gemv_iq_q8<CODE, 1, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
      else if (M == 2) ncpdl::launch(k_gemv_iq_q8<CODE, 2, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
 diff --git a/engine/src/nemochonk/ncx/ncx_kernels.cu b/engine/src/nemochonk/ncx/ncx_kernels.cu
+index fad24d96ae7c380c9a27b8cc3e4aaa05db794510..bdd742d574f734ed37e84903c0d5b141e3447d1b 100644
 --- a/engine/src/nemochonk/ncx/ncx_kernels.cu
 +++ b/engine/src/nemochonk/ncx/ncx_kernels.cu
 @@ -1,5 +1,6 @@
@@ -5639,7 +6121,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_kernels.cu b/engine/src/nemochonk/ncx/
  void launch_gdp_commit(const GdpCommitDesc* d_descs, int n_layers, int n_commit, int H, float decay_lower_bound, cudaStream_t st) {
      gdppp::launch_gdp_commit_impl(d_descs, n_layers, n_commit, H, decay_lower_bound, st);
  }
-@@ -2178,6 +2227,22 @@ void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, in
+@@ -2178,6 +2227,35 @@ void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, in
  }
  
  #if !defined(STRATA_USE_HIP)
@@ -5659,10 +6141,23 @@ diff --git a/engine/src/nemochonk/ncx/ncx_kernels.cu b/engine/src/nemochonk/ncx/
 +void launch_gemv_iq_prepared(int code, const uint8_t* raw, const int8_t* xq, const float2* xd, int M, int N, int K, int ld_y, int col_off, __nv_bfloat16* y, cudaStream_t st) {
 +    iqtrunk::dispatch_code<__nv_bfloat16>(code, raw, xq, xd, M, N, K, ld_y, col_off, y, st);
 +}
++int& q8_blocks_for_bench() { return iqtrunk::q8_stream_blocks(); }
++int q8_code_for_bench() { return DC_Q8_0; }
++bool launch_gemv_iq_together(const int* codes, const uint8_t* const* raws, const int* ns, const int* cols, int n, const int8_t* xq, const float2* xd, int M, int K, int ld_y,
++                             __nv_bfloat16* y, cudaStream_t st) {
++    iqtrunk::Q8Parts P{};
++    if (n < 1 || n > 6) return false;
++    for (int i = 0; i < n; ++i) {
++        if (codes[i] != DC_Q8_0) return false;
++        P.raw[i] = raws[i]; P.col[i] = cols[i]; P.beg[i + 1] = P.beg[i] + ns[i];
++    }
++    P.n = n;
++    return iqtrunk::q8_parts<__nv_bfloat16>(P, xq, xd, M, K, ld_y, y, st);
++}
  void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
                         const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
                         const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st) {
-@@ -2210,4 +2275,115 @@ void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1
+@@ -2210,4 +2288,115 @@ void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1
      const int tot = n0 + n1 + n2 + n3 + n4 + n5;
      k_pack_6_bf16<<<dim3((tot + 255) / 256, T), 256, 0, st>>>(a0, n0, a1, n1, a2, n2, a3, n3, a4, n4, a5, n5, dst, T);
  }
@@ -5779,6 +6274,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_kernels.cu b/engine/src/nemochonk/ncx/
 +
  }  // namespace ncx
 diff --git a/engine/src/nemochonk/ncx/ncx_kernels.hpp b/engine/src/nemochonk/ncx/ncx_kernels.hpp
+index 0561c52abaa7ef25dde7b23fe61921971161e9d6..b1d98cb3bb87fd5c3123ac8bd76ec2a8ae44bdaa 100644
 --- a/engine/src/nemochonk/ncx/ncx_kernels.hpp
 +++ b/engine/src/nemochonk/ncx/ncx_kernels.hpp
 @@ -9,7 +9,7 @@ namespace ncx {
@@ -5851,7 +6347,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_kernels.hpp b/engine/src/nemochonk/ncx
  struct LogitCand { int32_t id; float val; };
  void launch_filter_logits(const float* logits, int vocab, const float* d_max_val, float offset, int32_t* d_cnt,
                            LogitCand* d_out, int max_out, cudaStream_t st,
-@@ -241,9 +274,22 @@ int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, i
+@@ -241,9 +274,27 @@ int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, i
  bool launch_repack_iq_to_r4(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st);
  void launch_decode_iq_h(int code, const uint8_t* src, int rows, int cols, __half* out, cudaStream_t st);
  #endif
@@ -5870,11 +6366,16 @@ diff --git a/engine/src/nemochonk/ncx/ncx_kernels.hpp b/engine/src/nemochonk/ncx
 +// gdp_peer: all six projections as GGUF codes from one prepared input; skip_k leaves the k rows out (the second card makes them). xq / xd: the prepared input
 +void launch_gdp_in_iq_parts(const int codes[6], const uint8_t* const raws[6], const int ns[6], bool skip_k, const __nv_bfloat16* x, int M, int K,
 +                            __nv_bfloat16* dst, const int8_t** xq, const float2** xd, cudaStream_t st);
++int& q8_blocks_for_bench();
++int q8_code_for_bench();
++// several Q8_0 matrices that read the same prepared input, in one launch (NCX_Q8_STREAM); false: not possible, nothing launched
++bool launch_gemv_iq_together(const int* codes, const uint8_t* const* raws, const int* ns, const int* cols, int n, const int8_t* xq, const float2* xd, int M, int K, int ld_y,
++                             __nv_bfloat16* y, cudaStream_t st);
 +void launch_gemv_iq_prepared(int code, const uint8_t* raw, const int8_t* xq, const float2* xd, int M, int N, int K, int ld_y, int col_off, __nv_bfloat16* y, cudaStream_t st);
  void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
                         const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
                         const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st);
-@@ -252,4 +298,7 @@ void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1
+@@ -252,4 +303,7 @@ void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1
                          const __nv_bfloat16* a2, int n2, const __nv_bfloat16* a3, int n3,
                          const __nv_bfloat16* a4, int n4, const __nv_bfloat16* a5, int n5,
                          __nv_bfloat16* dst, int T, cudaStream_t st);
@@ -5882,7 +6383,64 @@ diff --git a/engine/src/nemochonk/ncx/ncx_kernels.hpp b/engine/src/nemochonk/ncx
 +                               const uint8_t* peer_own_layer, float cache_bias, int32_t* topk_ids, float* topk_weights,
 +                               int T, int E, int K, float routed_scale, cudaStream_t st);
  }  // namespace ncx
+diff --git a/engine/src/nemochonk/ncx/ncx_kvarena.hpp b/engine/src/nemochonk/ncx/ncx_kvarena.hpp
+index ee50a3a962322fb84eef34a8e5a5abe4ac92f045..d019827157f031b2729a7beb2d8993a6af148d8e 100644
+--- a/engine/src/nemochonk/ncx/ncx_kvarena.hpp
++++ b/engine/src/nemochonk/ncx/ncx_kvarena.hpp
+@@ -11,6 +11,9 @@
+ #include <cstddef>
+ #include <cstdint>
+ namespace ncx {
++// what the arenas of this process have mapped on the card, in bytes
++inline long long& vmm_bytes() { static long long b = 0; return b; }
++
+ class KvArena {
+ public:
+     bool init(int, size_t) { return false; }
+@@ -48,6 +51,9 @@ public:
+ 
+ namespace ncx {
+ 
++// what the arenas of this process have mapped on the card, in bytes
++inline long long& vmm_bytes() { static long long b = 0; return b; }
++
+ class KvArena {
+ public:
+     struct Region {
+@@ -102,6 +108,7 @@ public:
+             d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+             if (a.access(r.va + r.mapped, add, &d, 1) != CUDA_SUCCESS) { a.unmap(r.va + r.mapped, add); a.release(h); return false; }
+             r.chunks.push_back({h, r.mapped, add});
++            vmm_bytes() += (long long)add;
+             r.mapped = target;
+         }
+         return true;
+@@ -117,6 +124,7 @@ public:
+                 r.chunks.pop_back();
+                 a.unmap(r.va + c.off, c.size);
+                 a.release(c.h);
++                vmm_bytes() -= (long long)c.size;
+                 r.mapped = c.off;
+             }
+         }
+@@ -193,6 +201,7 @@ public:
+             chunks_.pop_back();
+             a.unmap(va_ + c.off, c.size);
+             a.release(c.h);
++            vmm_bytes() -= (long long)c.size;
+             mapped_ = c.off;
+             freed += c.size;
+         }
+@@ -221,6 +230,7 @@ public:
+                 break;
+             }
+             chunks_.push_back({h, mapped_, add});
++            vmm_bytes() += (long long)add;
+             mapped_ += add;
+         }
+         return mapped_;
 diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index 754d0636078ce2f6f678aef3c66f96e25a8cefdb..00c693b206eedb8bdd9ce828c55f20bdf262d0ce 100644
 --- a/engine/src/nemochonk/ncx/ncx_main.cu
 +++ b/engine/src/nemochonk/ncx/ncx_main.cu
 @@ -16,12 +16,15 @@
@@ -5901,7 +6459,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
  #include "nc_pdl.cuh"
  
  #ifndef NCX_VERSION
-@@ -43,6 +46,7 @@
+@@ -43,10 +46,21 @@
  #include <cstring>
  #include <filesystem>
  #include <fstream>
@@ -5909,7 +6467,68 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
  #include <map>
  #include <functional>
  #include <numeric>
-@@ -298,8 +302,10 @@ struct QLin {
++#include <ctime>
+ #include <sstream>
++#include <sys/stat.h>
++#if defined(__linux__)
++#include <fcntl.h>
++#include <malloc.h>
++#include <sched.h>
++#include <sys/resource.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
+ #include <string>
+ // sp-mega 12-19: the early shared expert / parallel down projection default ON for NVIDIA; OFF for HIP (only a syntax compile ran there, and HIP had an early-path regression before)
+ #if defined(STRATA_USE_HIP)
+@@ -175,6 +189,38 @@ static double ncx_host_avail_bytes() {
+ // cudaMemGetInfo, made right for unified memory (nc-spark lane). On the GB10 (DGX Spark) the GPU's "free" memory is the system's
+ // MemFree: the page cache of the pack just read (47 GiB) counts as used, so the planner saw 54 of 122 GiB, picked a 20 GiB expert
+ // POOL and then read experts from SSD. The cache is reclaimable, so on an integrated GPU free = max(cudaMemGetInfo, MemAvailable).
++// NCX_LEND=file: the image maker is another process on this card. While it works, the file holds the MiB it needs and is touched every second; file.have holds what it may take
++// (0: nothing, or not any more). The expert cache gives the memory between two steps - every expert in it is also in RAM - and gets it back when the file is gone or old.
++// What is promised but not taken yet is no free memory for anybody here; a conversation that grows comes first: then the loan ends early.
++struct NcxLend {
++    std::string file;
++    size_t bytes = 0, used0 = 0, keep = (size_t)1536 << 20;  // keep: the loan ends before the expert cache is smaller than this (second number in the file)
++    long long own0 = 0;
++    double not_before = 0;
++    std::function<long long()> eyes;  // the picture encoder's card memory
++    long long own() const { return ncx::vmm_bytes() + (eyes ? eyes() : 0); }
++    long long taken(size_t used) const { return (long long)used - (long long)used0 - (own() - own0); }
++    size_t owed(size_t used) const {
++        if (!bytes) return 0;
++        const long long t = std::max(0ll, taken(used));
++        return t >= (long long)bytes ? 0 : bytes - (size_t)t;
++    }
++    void tell(size_t mib) const {
++        const std::string to = file + ".have", part = to + ".part";
++        if (FILE* f = std::fopen(part.c_str(), "w")) { std::fprintf(f, "%zu\n", mib); std::fclose(f); std::rename(part.c_str(), to.c_str()); }
++    }
++    void take_back() {  // a conversation needs the memory now
++        if (!bytes) return;
++        tell(0);
++        const double t0 = now_s();
++        size_t fb = 0, tb = 0;
++        do { std::this_thread::sleep_for(std::chrono::milliseconds(4)); CK(cudaMemGetInfo(&fb, &tb)); } while (taken(tb - fb) > (64ll << 20) && now_s() - t0 < 8.0);
++        bytes = 0;
++        not_before = now_s() + 15;
++        std::fprintf(stderr, "[lend] a conversation needs the memory: back after %.0f ms\n", 1e3 * (now_s() - t0));
++    }
++};
++static NcxLend ncx_lend;
+ static void ncx_mem_info(size_t* fb, size_t* tb) {
+     CK(cudaMemGetInfo(fb, tb));
+     static int integrated = -1;
+@@ -183,6 +229,7 @@ static void ncx_mem_info(size_t* fb, size_t* tb) {
+         cudaDeviceGetAttribute(&v, cudaDevAttrIntegrated, 0);
+         integrated = v;
+     }
++    if (ncx_lend.bytes) *fb -= std::min(*fb, ncx_lend.owed(*tb - *fb));
+     if (!integrated || std::getenv("NCX_NO_UMA_AVAIL")) return;
+ #if defined(_WIN32)
+     return;  // Windows UMA (Strix): cudaMemGetInfo follows the WDDM budget, left as it was
+@@ -298,8 +345,10 @@ struct QLin {
  
  struct Gdp {
      QLin w_in, wo;
@@ -5920,7 +6539,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      bf16 *conv_w = nullptr, *o_norm = nullptr;
      float *A_log = nullptr, *dt_bias = nullptr;
      bf16 *q_conv = nullptr, *k_conv = nullptr, *v_conv = nullptr;
-@@ -317,7 +323,7 @@ struct Dsa {
+@@ -317,7 +366,7 @@ struct Dsa {
      bf16 *ikc = nullptr;
  };
  struct Layer {
@@ -5929,7 +6548,47 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      bf16* attn_norm = nullptr;
      float *a_read = nullptr, *a_write = nullptr, *a_ret = nullptr;
      Gdp gdp;
-@@ -483,6 +489,11 @@ struct Engine {
+@@ -452,6 +501,39 @@ static bool want_elastic_kv_budget(double budget_gib, int ctx) {
+ #endif
+ }
+ 
++// NCX_RAM_HUGE=1: the experts' RAM in 2 MB pages. With 4 kB pages every page of a matrix costs the processor a walk of the page table and restarts its
++// read-ahead. Ordinary memory with a hint, registered with the driver; whatever the system cannot give in 2 MB pages stays in 4 kB ones. nullptr: not wanted or not possible.
++static uint8_t* ncx_ram_huge(size_t bytes) {
++    const char* v = std::getenv("NCX_RAM_HUGE");
++    if (!v || std::atoi(v) <= 0) return nullptr;
++#if defined(__linux__) && defined(MADV_HUGEPAGE)
++    const size_t P = (size_t)2 << 20, n = (bytes + P - 1) & ~(P - 1);
++    const double t0 = now_s();
++    uint8_t* raw = (uint8_t*)mmap(nullptr, n + P, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++    if (raw == (uint8_t*)MAP_FAILED) return nullptr;
++    uint8_t* p = (uint8_t*)(((uintptr_t)raw + P - 1) & ~(uintptr_t)(P - 1));
++    if (p > raw) munmap(raw, (size_t)(p - raw));
++    if (raw + P > p) munmap(p + n, (size_t)(raw + P - p));
++    (void)madvise(p, n, MADV_HUGEPAGE);
++    std::vector<std::thread> th;  // touched by several threads: one alone needs many seconds for this much
++    std::atomic<size_t> at{0};
++    for (int t = 0; t < 8; ++t) th.emplace_back([&]() { for (size_t i; (i = at.fetch_add(P)) < n;) for (size_t j = 0; j < P; j += 4096) *(volatile uint8_t*)(p + i + j) = 0; });
++    for (auto& t : th) t.join();
++    long kb = 0;
++    if (std::FILE* f = std::fopen("/proc/self/smaps_rollup", "r")) { char l[256]; while (std::fgets(l, sizeof l, f)) if (std::sscanf(l, "AnonHugePages: %ld", &kb) == 1) break; std::fclose(f); }
++    if (cudaHostRegister(p, n, cudaHostRegisterMapped | cudaHostRegisterPortable) != cudaSuccess) {
++        (void)cudaGetLastError();
++        munmap(p, n);
++        std::fprintf(stderr, "[ncx] NCX_RAM_HUGE: the driver does not take this memory; as before\n");
++        return nullptr;
++    }
++    std::fprintf(stderr, "[ncx] NCX_RAM_HUGE: %.1f GiB for the experts, %.1f GiB in 2 MB pages, %.1f s\n", n / 1073741824.0, kb / 1048576.0, now_s() - t0);
++    return p;
++#else
++    return nullptr;
++#endif
++}
++
+ struct Engine;
+ static Engine* g_prof_engine = nullptr;
+ struct Engine {
+@@ -483,8 +565,15 @@ struct Engine {
      cublasHandle_t cb = nullptr;
      std::vector<Layer> L;
      QLin lm_head;
@@ -5940,8 +6599,12 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
 +    float *d_h2_y = nullptr, *d_h2_need = nullptr;
      bf16 *final_norm = nullptr, *ones768 = nullptr;
      std::vector<uint8_t> emb_host;
++    const uint8_t* emb_p = nullptr;  // the embedding table: emb_host, or the model file itself (NCX_EMB_FILE=1)
++    bool emb_file = false;
      const ncx::Tensor* embed_t = nullptr;  // embedding rows are decoded on demand (host gather -> GPU decode)
-@@ -555,8 +566,13 @@ struct Engine {
+     uint8_t *h_emb_raw = nullptr, *d_emb_raw = nullptr;
+     size_t emb_row_bytes = 0;
+@@ -555,8 +644,13 @@ struct Engine {
          for (int e = 0; e < NEXP; ++e) {
              const size_t g = (size_t)slot * NEXP + e;
              ncx::ExpDesc d = h_tab_meta[g];
@@ -5956,7 +6619,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
              h_tab_all[g] = d;
          }
      }
-@@ -604,7 +620,7 @@ struct Engine {
+@@ -604,7 +698,7 @@ struct Engine {
      bool pp_super_had_prev = false;
      int pp_super_T = 0;              // super-batch token capacity (>= pp_T; S = ceil(pp_super_T / pp_T) chunks)
      size_t pp_borrow_start = 0;      // byte offset of borrowed tail in tier.d_pool
@@ -5965,7 +6628,17 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      int pp_stg_used_hi = 0;          // max staging slot index written in [pp_old_nslots, tier.nslots)
      inline void pp_note_stg_slot(int slot) {
          if (pp_on && slot + 1 > pp_stg_used_hi) pp_stg_used_hi = slot + 1;
-@@ -637,7 +653,7 @@ struct Engine {
+@@ -612,6 +706,9 @@ struct Engine {
+     ncx::ExpDesc* d_pp_res_tab = nullptr;
+     ncx::ExpDesc* d_pp_stg_tabs = nullptr;
+     std::vector<PPStgGroup> pp_stg_groups;
++    std::vector<float> pp_use;       // how often the texts read lately chose each expert (512 rows' worth); orders the groups of a layer
++    int32_t* h_pp_ids = nullptr;     // pinned: the experts that the rows of a pass chose in one layer
++    cudaEvent_t ev_pp_ids = nullptr;
+     std::vector<int> pp_layer_g0, pp_layer_gn;
+     float* d_lm_streams = nullptr;
+     bf16* d_lm_latent = nullptr;
+@@ -637,7 +734,7 @@ struct Engine {
          return IDX_TILE;
      }
      void alloc_row_scratch(size_t T);
@@ -5974,7 +6647,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      void pp_end();
      void fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs);
      void prefill_super(const int* ids, int M_tot, bool want_last_logits);
-@@ -659,6 +675,32 @@ struct Engine {
+@@ -659,6 +756,42 @@ struct Engine {
      size_t stage_cap = 0;
      size_t bytes_trunk = 0, bytes_experts = 0, bytes_state = 0;
      int pos = 0;
@@ -5985,7 +6658,17 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
 +        std::vector<G> gdp;  // by layer
 +        std::vector<D> dsa;
 +    };
-+    struct Slice { int r0, n, pos; const SeatPtrs* p; };
++    struct Slice { int r0, n, pos; const SeatPtrs* p; uint8_t* snap = nullptr; };  // snap: pinned; the recurrent states behind its last row, as a checkpoint holds them
++    static constexpr size_t gdp_state_bytes() { return (size_t)(DQ + DK + DV) * 6 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
++    void gdp_snap(const Layer& l, size_t li, uint8_t* to) {  // queued behind this layer's rows; l works on the conversation's state
++        size_t k = 0;
++        for (size_t i = 0; i < li; ++i) k += L[i].mixer == 1;
++        to += k * gdp_state_bytes();
++        CK(cudaMemcpyAsync(to, l.gdp.q_conv, (size_t)DQ * 6, cudaMemcpyDeviceToHost, st));
++        CK(cudaMemcpyAsync(to + (size_t)DQ * 6, l.gdp.k_conv, (size_t)DK * 6, cudaMemcpyDeviceToHost, st));
++        CK(cudaMemcpyAsync(to + (size_t)(DQ + DK) * 6, l.gdp.v_conv, (size_t)DV * 6, cudaMemcpyDeviceToHost, st));
++        CK(cudaMemcpyAsync(to + (size_t)(DQ + DK + DV) * 6, l.gdp.ssm, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyDeviceToHost, st));
++    }
 +    struct SeatSwap {  // one layer works on another conversation's state while this lives; p == nullptr: on the bound one's
 +        Layer& l;
 +        SeatPtrs::G g;
@@ -6007,7 +6690,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      std::string taps_dir;
  
      // scratch
-@@ -724,9 +766,179 @@ struct Engine {
+@@ -724,9 +857,179 @@ struct Engine {
      bool pool_fuse = std::getenv("NCX_POOL_FUSE") == nullptr || std::atoi(std::getenv("NCX_POOL_FUSE")) != 0;
      cudaStream_t stc = nullptr;
      cudaEvent_t ev_copy = nullptr, ev_ids = nullptr;
@@ -6188,7 +6871,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      // two-GPU expert parallelism (ncx_peer): peer_dev >= 0 splits the routed experts over device 0 and peer_dev
      std::unique_ptr<ncx::PeerExperts> peer;
      int peer_dev = -1;
-@@ -755,6 +967,8 @@ struct Engine {
+@@ -755,6 +1058,8 @@ struct Engine {
      ncx::ArchConfig acfg;
      bool arch_ready = false;
      bool img_active = false;
@@ -6197,7 +6880,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      std::vector<uint16_t> img_emb;  // [img_count, 3072] bf16 rows from the vision encoder
      size_t img_count = 0, img_next = 0;
      std::vector<std::pair<uint64_t, cudaGraphExec_t>> seg_graphs;
-@@ -771,6 +985,58 @@ struct Engine {
+@@ -771,6 +1076,58 @@ struct Engine {
          return (int)r;
      }
      bool prof = false;
@@ -6256,7 +6939,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      long w_pairs = 0, w_uniq = 0;  // sp-moe: pairs and distinct experts of decode windows (T = 2..8)
      double ht_sync = 0, ht_host = 0;
      long ht_n = 0;
-@@ -797,7 +1063,13 @@ struct Engine {
+@@ -797,7 +1154,13 @@ struct Engine {
          CK(cudaStreamSynchronize(st));
          for (size_t i = 1; i < pn; ++i) {
              float ms = 0;
@@ -6271,7 +6954,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
              bool f = false;
              for (auto& a : pacc) if (a.first == ptag[i]) { a.second += ms; f = true; break; }
              if (!f) pacc.emplace_back(ptag[i], (double)ms);
-@@ -952,6 +1224,10 @@ struct Engine {
+@@ -952,6 +1315,10 @@ struct Engine {
          } else {
              ensure_stage(t->bytes);
              CK(cudaMemcpy(d_stage, src, t->bytes, cudaMemcpyHostToDevice));
@@ -6282,7 +6965,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
              ncx::launch_decode_bf16(t->code, d_stage, (int)N, (int)K, t->fwht, d_e8p, d, st);
              CK(cudaStreamSynchronize(st));
          }
-@@ -1019,6 +1295,7 @@ struct Engine {
+@@ -1019,6 +1386,7 @@ struct Engine {
                  w.code = t->code;
                  w.raw = dalloc<uint8_t>((size_t)t->bytes, &bytes_trunk);
                  CK(cudaMemcpy(w.raw, P->ptr(*t), (size_t)t->bytes, cudaMemcpyHostToDevice));
@@ -6290,12 +6973,16 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
              }
  #endif
              if (name.find("layers.") == 0 || name == "output.weight")
-@@ -1385,15 +1662,24 @@ struct Engine {
+@@ -1385,15 +1753,28 @@ struct Engine {
  
      void embed_rows(const int* ids, int T) {
          if (emb_inflight && ev_emb_done) { CK(cudaEventSynchronize(ev_emb_done)); emb_inflight = false; }
 -        for (int t = 0; t < T; ++t) std::memcpy(h_emb_raw + (size_t)t * emb_row_bytes, emb_host.data() + (size_t)ids[t] * emb_row_bytes, emb_row_bytes);
-+        for (int t = 0; t < T; ++t) std::memcpy(h_emb_raw + (size_t)t * emb_row_bytes, emb_host.data() + (size_t)(ids[t] < VOCAB ? ids[t] : 10) * emb_row_bytes, emb_row_bytes);
++        if (emb_file && T > 8) for (int t = 0; t < T; ++t) {  // rows that are not in RAM: ask for all of them first
++            const uintptr_t a = (uintptr_t)(emb_p + (size_t)(ids[t] < VOCAB ? ids[t] : 10) * emb_row_bytes), b = a & ~(uintptr_t)4095;
++            (void)madvise((void*)b, (size_t)(a + emb_row_bytes - b), MADV_WILLNEED);
++        }
++        for (int t = 0; t < T; ++t) std::memcpy(h_emb_raw + (size_t)t * emb_row_bytes, emb_p + (size_t)(ids[t] < VOCAB ? ids[t] : 10) * emb_row_bytes, emb_row_bytes);
          if (embed_t->code == ncx::C_BF16) {
              CK(cudaMemcpyAsync(d_emb, h_emb_raw, (size_t)T * emb_row_bytes, cudaMemcpyHostToDevice, st));
              if (ev_emb_done) { CK(cudaEventRecord(ev_emb_done, st)); emb_inflight = true; }
@@ -6316,7 +7003,22 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
          if (img_active)  // [IMG] (id 10) positions take the next row of the vision encoder output
              for (int t = 0; t < T; ++t)
                  if (ids[t] == 10 && img_next < img_count) { CK(cudaMemcpyAsync(d_emb + (size_t)t * H, img_emb.data() + img_next * H, (size_t)H * 2, cudaMemcpyHostToDevice, st)); ++img_next; }
-@@ -1592,10 +1878,36 @@ struct Engine {
+@@ -1534,11 +1915,11 @@ struct Engine {
+         ncx::MtpRingMeta* d_ring_meta = nullptr;
+         ncx::MtpRingMeta* h_ring_meta = nullptr;
+         // 2-Bit Unshrunk Proxy Draft Head (32,768 base + 512 dynamic context = 33,280 rows, ~30.5 MiB L2-resident)
+-        static constexpr int PROXY_BASE = 32768;
++        static constexpr int PROXY_BASE = 65536;
+         static constexpr int PROXY_CTX = 512;
+         static constexpr int PROXY_PROMPT = 384;
+-        static constexpr int PROXY_ROWS = PROXY_BASE + PROXY_CTX;  // 33280
+-        static constexpr int PROXY_TILES = PROXY_ROWS / 32;        // 1040
++        static constexpr int PROXY_ROWS = PROXY_BASE + PROXY_CTX;  // 66048
++        static constexpr int PROXY_TILES = PROXY_ROWS / 32;        // 2064
+         int32_t* d_dvocab = nullptr;          // [PROXY_ROWS] global Tekken token IDs (-1 = masked)
+         uint4* d_proxy_codes = nullptr;       // [PROXY_TILES * 48 * 32] packed 2-bit codes (12.375 MiB)
+         __half2* d_proxy_scales = nullptr;    // [PROXY_TILES * 48 * 32] unshrunk FP16 scales (3.094 MiB)
+@@ -1592,10 +1973,36 @@ struct Engine {
      void pool_group(const std::vector<int>& experts, const std::vector<std::vector<int>>& by_e, int base_g, int T);
      int pick_victim(const std::vector<char>& protect, bool hot_region, uint32_t need);
      int pick_victim_heat(const std::vector<char>& protect, uint32_t need);
@@ -6353,7 +7055,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      void logits(int row0, int n);
      void reset();
  };
-@@ -1630,6 +1942,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+@@ -1630,6 +2037,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
          std::fprintf(stderr, "open %s: %s\n", path.c_str(), err.c_str());
          return false;
      }
@@ -6361,7 +7063,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      if (!pack.have_e8p && !pack.is_gguf) {
          std::fprintf(stderr, "pack has no sq.e8p_tables\n");
          return false;
-@@ -1748,8 +2061,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+@@ -1748,17 +2156,33 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
          ncx_mem_info(&fb, &tb);
          used0 = tb - fb;  // CUDA context + cuBLAS handle
      }
@@ -6372,8 +7074,17 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
          // Measured across BW_BIG (5090), BW_SMALL (5060 Ti), ADA (4090), AMPERE (3090/3060), TURING (2080 Ti), VOLTA (V100):
          // W2P=2 wins for raw IQ experts (more CTAs/SM for LUT latency hiding); FULL 100% R4 overrides to W2P=4 in setup_experts().
          ncx::set_expert_shapes(acfg.w1_rows_per_warp, 2, acfg.expert_int8 ? 1 : 0);
-@@ -1759,6 +2072,16 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
-     emb_host.assign(pack.ptr(*embed_t), pack.ptr(*embed_t) + embed_t->bytes);  // the embedding table stays in RAM (rows are gathered per token)
+     }
+     embed_t = need("tok_embeddings.weight");
+     emb_row_bytes = (size_t)ncx::matrix_bytes(embed_t->code, 1, H);
+-    emb_host.assign(pack.ptr(*embed_t), pack.ptr(*embed_t) + embed_t->bytes);  // the embedding table stays in RAM (rows are gathered per token)
++    if (const char* v = std::getenv("NCX_EMB_FILE")) emb_file = std::atoi(v) != 0;
++    if (emb_file) {
++        emb_p = pack.ptr(*embed_t);
++        const uintptr_t b = (uintptr_t)emb_p & ~(uintptr_t)4095;
++        (void)madvise((void*)b, (size_t)((uintptr_t)emb_p + embed_t->bytes - b), MADV_RANDOM);
++        std::fprintf(stderr, "[ncx] NCX_EMB_FILE: the word table is read from the model file, %.2f GiB less RAM\n", embed_t->bytes / 1073741824.0);
++    } else { emb_host.assign(pack.ptr(*embed_t), pack.ptr(*embed_t) + embed_t->bytes); emb_p = emb_host.data(); }  // the embedding table stays in RAM (rows are gathered per token)
      CK(cudaMallocHost(&h_emb_raw, (size_t)std::max(tmax, pp_max) * emb_row_bytes));
      lm_head = up_q("output.weight", VOCAB, H);
 +    if (const char* v = std::getenv("NCX_HEAD2"); v && std::atoi(v) != 0 && lm_head.code == ncx::C_Q8_0) {
@@ -6389,7 +7100,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      final_norm = up_bf16("norm.weight", 1, H);
      readout = up_f32("wide_residual_readout.read_logit", 3);
      {
-@@ -1790,6 +2113,22 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+@@ -1790,6 +2214,22 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                      g.w_in_parts[3] = up_q(p + "attention.wgate.weight", DG, H);
                      g.w_in_parts[4] = up_q(p + "attention.wdecay.weight", DD, H);
                      g.w_in_parts[5] = up_q(p + "attention.wbeta.weight", DB, H);
@@ -6412,7 +7123,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
                  }
                  g.wo = up_q(p + "attention.wo.weight", H, DG);
                  g.conv_w = up_bf16(p + "attention.w_conv1d.weight", DQ + DK + DV, 4);
-@@ -2003,14 +2342,15 @@ void Engine::alloc_row_scratch(size_t T) {
+@@ -2003,14 +2443,15 @@ void Engine::alloc_row_scratch(size_t T) {
  #if !defined(STRATA_USE_HIP)
      static const bool iq_q8_env = !std::getenv("NCX_IQ_FP32") || std::atoi(std::getenv("NCX_IQ_FP32")) == 0;
      const bool skip_xs_ha = pp_aliasing && !f16tc && (
@@ -6432,7 +7143,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      size_t mix_ffn_base = 0, mix_ffn_end = 0;
      if (dmode) {
          mix_ffn_base = arena_used;
-@@ -2139,6 +2479,22 @@ void Engine::setup_experts() {
+@@ -2139,6 +2580,22 @@ void Engine::setup_experts() {
      }
      const double t0 = now_s();
      const size_t total_experts = pack.experts.size();
@@ -6455,7 +7166,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      const uint64_t n4 = pack.sec_len[4];
      size_t fb = 0, tb = 0;
      ncx_mem_info(&fb, &tb);
-@@ -2625,7 +2981,7 @@ void Engine::setup_experts() {
+@@ -2625,7 +3082,7 @@ void Engine::setup_experts() {
      const size_t scratch_bytes = (size_t)tier.nscratch * tier.slot_bytes;
      const size_t hot_bytes = pool_bytes - scratch_bytes;
      {
@@ -6464,7 +7175,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
          size_t off = pool_elastic ? scratch_bytes : 0;
          const size_t hot_limit = off + hot_bytes;
          int nh = 0, nfull = 0;
-@@ -2699,7 +3055,7 @@ void Engine::setup_experts() {
+@@ -2699,7 +3156,7 @@ void Engine::setup_experts() {
      CK(cudaStreamCreateWithFlags(&stc, cudaStreamNonBlocking));
      CK(cudaEventCreateWithFlags(&ev_copy, cudaEventDisableTiming));
      CK(cudaEventCreateWithFlags(&ev_ids, cudaEventDisableTiming));
@@ -6473,7 +7184,16 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      {
          int thr = cpu_threads;
          if (thr < 0) {
-@@ -2867,9 +3223,10 @@ void Engine::setup_experts() {
+@@ -2858,7 +3315,7 @@ void Engine::setup_experts() {
+         if (budget > 0) {
+             // Back off cleanly if cudaHostAlloc / cudaMallocHost fails at the initial budget (e.g. OS pin ceiling / RLIMIT_MEMLOCK).
+             uint8_t* pin = nullptr;
+-            bool pin_mapped = false;
++            bool pin_mapped = false, pin_huge = false;
+             std::vector<int> pinned;
+             std::vector<int64_t> offsets;
+             uint64_t off = 0;
+@@ -2867,12 +3324,14 @@ void Engine::setup_experts() {
                  pinned.clear();
                  off = 0;
                  for (int g : ram_order) {
@@ -6486,7 +7206,11 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
                      pinned.push_back(g);
                  }
                  if (off == 0) break;
-@@ -2894,14 +3251,16 @@ void Engine::setup_experts() {
++                if ((pin = ncx_ram_huge((size_t)off)) != nullptr) { pin_huge = true; pin_mapped = true; break; }
+                 cudaError_t alloc_rc = cudaHostAlloc((void**)&pin, (size_t)off, cudaHostAllocMapped);
+                 if (alloc_rc == cudaSuccess) { pin_mapped = true; break; }
+                 (void)cudaGetLastError();
+@@ -2894,19 +3353,21 @@ void Engine::setup_experts() {
                  th.reserve(nth);
                  for (int t = 0; t < nth; ++t)
                      th.emplace_back([&, t]() {
@@ -6504,7 +7228,13 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
                          }
                      });
                  for (auto& x : th) x.join();
-@@ -2925,6 +3284,31 @@ void Engine::setup_experts() {
+                 if (!read_ok.load()) {
+-                    (void)cudaFreeHost(pin);
++                    if (pin_huge) { (void)cudaHostUnregister(pin); (void)munmap(pin, (size_t)off); } else (void)cudaFreeHost(pin);
+                     std::fprintf(stderr, "[ncx] pinned RAM tier: pack read failed; its experts remain on PACK/pageable\n");
+                 } else {
+                     tier.h_pin = pin;
+@@ -2925,6 +3386,31 @@ void Engine::setup_experts() {
              }
          }
      }
@@ -6536,7 +7266,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      // Auto-sized ordinary-pageable overflow tier: fills remaining free host RAM whenever pinned RAM stops short of local experts,
      // eliminating Windows ~15 GiB pin ceilings and 32 GB RAM SSD cliffs. NCX_PAGEABLE_RAM_GIB=0 disables; explicit value overrides.
      const uint64_t n4_local = peer ? (n4 > peer->shard_bytes(1) ? n4 - peer->shard_bytes(1) : 0) : n4;
-@@ -3005,6 +3389,44 @@ void Engine::setup_experts() {
+@@ -3005,6 +3491,44 @@ void Engine::setup_experts() {
      // Split concurrent CPU miss compute + async background VRAM promotion calibration:
      // keep cpool alive on fast links so pageable/PACK misses (and optionally 1-2 cold pinned misses) compute in place
      // overlapped with GPU resident experts + mixer instead of stalling on staging copies or PCIe.
@@ -6581,7 +7311,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      if (cpool) {
          const bool slow_link = (link_gbs > 0.0 && link_gbs < acfg.cpu_off_link_gbs) || !cpu_calib;
          if (cpu_calib) {
-@@ -3101,11 +3523,12 @@ void Engine::setup_experts() {
+@@ -3101,11 +3625,12 @@ void Engine::setup_experts() {
      promo_pending.assign(n_moe_layers, 0);
      for (size_t sl = 0; sl < n_moe_layers; ++sl) CK(cudaEventCreateWithFlags(&ev_promo[sl], cudaEventDisableTiming));
      slot_promo_gen.assign((size_t)tier.nslots, 0);
@@ -6595,7 +7325,22 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      }
      // Zero-sync Tier-1 direct-mapped pinned RAM: when 100% of experts fit in VRAM hot slots + device-mapped pinned RAM,
      // populate a static d_exp table so decode/verify (T<=8) runs with ZERO host ev_ids syncs and unlocks hipGraph capture!
-@@ -3200,7 +3623,15 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free) {
+@@ -3148,6 +3673,14 @@ void Engine::setup_experts() {
+ }
+ 
+ void Engine::shrink_hot_pool_for_kv(size_t want_free) {
++    if (ncx_lend.bytes && pool_arena.mapped_bytes() < want_free + ncx_lend.keep) {  // the loan ends before the cache becomes useless
++        size_t f0 = 0, f1 = 0, tb = 0;
++        ncx_mem_info(&f0, &tb);
++        ncx_lend.take_back();
++        ncx_mem_info(&f1, &tb);
++        if (f1 >= f0 + want_free) return;
++        want_free -= f1 > f0 ? f1 - f0 : 0;
++    }
+     if (!pool_elastic || tier.nhot_active <= 0) return;
+     CK(cudaStreamSynchronize(st));
+     if (st2) CK(cudaStreamSynchronize(st2));
+@@ -3200,7 +3733,15 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free) {
  
  void Engine::restore_hot_pool_after_kv() {
      if (!pool_elastic || tier.nhot_active >= tier.nhot) return;
@@ -6612,7 +7357,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      int nh = tier.nhot_active;
      while (nh < tier.nhot && tier.slot_off[(size_t)nh] + tier.slot_cap[(size_t)nh] <= mapped) ++nh;
      if (nh > tier.nhot_active) {
-@@ -3251,15 +3682,19 @@ bool Engine::ensure_kv_for(int tokens) {
+@@ -3251,15 +3792,19 @@ bool Engine::ensure_kv_for(int tokens) {
  
  // sp-pp-pool + Milestone 1: borrow the row scratch + layer-major super-batch buffers + static ExpDesc staging plan
  // from the coldest hot expert slots. Returns the per-chunk size C (Tmax when borrow is not possible / not useful).
@@ -6636,7 +7381,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      if (n_tokens <= tmax && pp_max <= tmax) return tmax;
      if (n_tokens < 2048 && n_tokens <= tmax) return tmax;
      const bool small_vram = (double)arch.vram_bytes < 10.5 * 1073741824.0;
-@@ -3267,10 +3702,13 @@ int Engine::pp_begin(int n_tokens, int tmax) {
+@@ -3267,10 +3812,13 @@ int Engine::pp_begin(int n_tokens, int tmax) {
      const size_t hot_base = tier.slot_off[0];
      const size_t hot_end = tier.slot_off[(size_t)tier.nhot_active - 1] + tier.slot_cap[(size_t)tier.nhot_active - 1];
      const size_t hot_span = hot_end > hot_base ? hot_end - hot_base : 0;
@@ -6652,7 +7397,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      // Align chunk size T to multiple of 64 when > tmax
      if (T > tmax && T < n_tokens) T = std::max(tmax, T & ~63);
      size_t row_need = 0;
-@@ -3292,29 +3730,32 @@ int Engine::pp_begin(int n_tokens, int tmax) {
+@@ -3292,29 +3840,32 @@ int Engine::pp_begin(int n_tokens, int tmax) {
      // Layer-major multi-chunk super-batch sizing (S = 1..max_S chunks of T tokens)
      const bool lm_env = !std::getenv("NCX_PP_LM") || std::atoi(std::getenv("NCX_PP_LM")) != 0;
      const size_t n_moe = pack.moe_ids.size();
@@ -6691,7 +7436,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      const size_t need = row_need + extra + tab_need + lm_need;
  
      int k = tier.nhot_active - 1;
-@@ -3336,15 +3777,14 @@ int Engine::pp_begin(int n_tokens, int tmax) {
+@@ -3336,15 +3887,14 @@ int Engine::pp_begin(int n_tokens, int tmax) {
      pp_old_nscratch = tier.nscratch;
      pp_borrow_start = start;
      pp_stg_used_hi = pp_old_nslots;
@@ -6709,7 +7454,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      pp_saved_split_slots_cap = split_slots_cap;
      d_arena = tier.d_pool + start + extra;
      arena_cap = hot_end - start - extra;
-@@ -3356,8 +3796,8 @@ int Engine::pp_begin(int n_tokens, int tmax) {
+@@ -3356,8 +3906,8 @@ int Engine::pp_begin(int n_tokens, int tmax) {
      // Allocate static ExpDesc tables + layer-major buffers inside the same borrowed arena
      d_pp_res_tab = dalloc<ncx::ExpDesc>(n_moe * NEXP);
      // Build static resident & off-card staging plan for ALL MoE layers ONCE (zero host sync during prefill!)
@@ -6720,7 +7465,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      std::vector<ncx::ExpDesc> h_res(n_moe * NEXP);
      pp_stg_groups.clear();
      pp_layer_g0.assign(n_moe, 0);
-@@ -3369,7 +3809,10 @@ int Engine::pp_begin(int n_tokens, int tmax) {
+@@ -3369,7 +3919,10 @@ int Engine::pp_begin(int n_tokens, int tmax) {
              const size_t g = m * NEXP + (size_t)e;
              ncx::ExpDesc d = h_tab_meta[g];
              const int r = tier.res[g];
@@ -6732,7 +7477,14 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
                  d.base = tier.d_pool + tier.slot_off[(size_t)r];
              } else {
                  d.base = nullptr;
-@@ -3380,7 +3823,7 @@ int Engine::pp_begin(int n_tokens, int tmax) {
+@@ -3377,10 +3930,14 @@ int Engine::pp_begin(int n_tokens, int tmax) {
+             }
+             h_res[g] = d;
+         }
++        if (hp) {  // the most used ones first
++            if (pp_use.empty()) { pp_use.resize(pack.experts.size()); for (size_t g = 0; g < pp_use.size(); ++g) pp_use[g] = pack.experts[g].p_hit * 512.0f; }
++            std::stable_sort(off_e.begin(), off_e.end(), [&](int a, int b) { return pp_use[m * NEXP + (size_t)a] > pp_use[m * NEXP + (size_t)b]; });
++        }
          pp_layer_g0[m] = (int)pp_stg_groups.size();
          for (size_t idx = 0; idx < off_e.size(); idx += (size_t)pf_half) {
              const int gi = (int)pp_stg_groups.size();
@@ -6741,7 +7493,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
              PPStgGroup grp;
              grp.moe_slot = (int)m;
              grp.half = half;
-@@ -3398,6 +3841,12 @@ int Engine::pp_begin(int n_tokens, int tmax) {
+@@ -3398,6 +3955,12 @@ int Engine::pp_begin(int n_tokens, int tmax) {
      }
      const size_t n_stg = pp_stg_groups.size();
      d_pp_stg_tabs = n_stg ? dalloc<ncx::ExpDesc>(n_stg * NEXP) : nullptr;
@@ -6754,7 +7506,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      if (use_multi) {
          d_lm_streams = dalloc<float>((size_t)super_T * R * H);
          d_lm_latent = dalloc<bf16>((size_t)super_T * LAT);
-@@ -3419,24 +3868,35 @@ int Engine::pp_begin(int n_tokens, int tmax) {
+@@ -3419,24 +3982,35 @@ int Engine::pp_begin(int n_tokens, int tmax) {
      CK(cudaMemcpy(d_pp_res_tab, h_res.data(), h_res.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
      if (n_stg > 0) {
          std::vector<ncx::ExpDesc> h_stg(n_stg * NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
@@ -6793,7 +7545,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      pp_t_begin = now_s();
      pp_fb0 = tier.fetch_bytes;
      pp_miss0 = (long)tier.misses;
-@@ -3445,7 +3905,7 @@ int Engine::pp_begin(int n_tokens, int tmax) {
+@@ -3445,7 +4019,7 @@ int Engine::pp_begin(int n_tokens, int tmax) {
                   100.0 * (double)(hot_end - start) / (double)std::max<size_t>(1, hot_span), n_stg, 1e3 * (now_s() - t0));
      std::fprintf(stderr, "[pp-pool] + %d staging slots (%.2f GiB), scratch region now %d slots (%d/half)\n",
                   std::max(0, stage_n), (double)extra / 1073741824.0, tier.nscratch, pf_half);
@@ -6802,7 +7554,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
  }
  
  // give the slots back: untouched lent slots are reused directly (zero PCIe copy!); clobbered ones are batch-restored
-@@ -3469,11 +3929,15 @@ void Engine::pp_end() {
+@@ -3469,11 +4043,15 @@ void Engine::pp_end() {
      pp_stg_groups.clear();
      pp_on = false;
      pp_lm_on = false;
@@ -6819,7 +7571,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
          ? (pp_borrow_start + (size_t)(pp_stg_used_hi - pp_old_nslots) * tier.slot_bytes)
          : pp_borrow_start;
      tier.slot_off.resize((size_t)pp_old_nslots);
-@@ -3594,13 +4058,28 @@ void Engine::fetch_experts_batch(const int* gs, const int* slots, int count, cud
+@@ -3594,13 +4172,28 @@ void Engine::fetch_experts_batch(const int* gs, const int* slots, int count, cud
  }
  
  void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
@@ -6837,7 +7589,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
 -    kv_ensure(pos + M_tot);
 +    if (!shared) kv_ensure(pos + M_tot);
 +    // the experts take the rows in chunks of C whoever they belong to; the mixers take the rows of one conversation at a time
-+    struct Part { int off, n, pos; const SeatPtrs* p; };
++    struct Part { int off, n, pos; const SeatPtrs* p; uint8_t* snap = nullptr; };
 +    std::vector<Part> parts;
 +    if (!shared) for (int c = 0; c < S; ++c) parts.push_back({c * C, std::min(C, M_tot - c * C), pos + c * C, nullptr});
 +    else {
@@ -6845,7 +7597,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
 +        for (const Slice& x : slices) {
 +            if (x.r0 != rows || x.n < 9) { std::fprintf(stderr, "prefill_super: bad slice\n"); std::exit(8); }
 +            const int k = (x.n + pp_T - 1) / pp_T, c = std::min(pp_T, ((x.n + k - 1) / k + 63) & ~63);
-+            for (int o = 0; o < x.n; o += c) parts.push_back({x.r0 + o, std::min(c, x.n - o), x.pos + o, x.p});
++            for (int o = 0; o < x.n; o += c) parts.push_back({x.r0 + o, std::min(c, x.n - o), x.pos + o, x.p, o + c >= x.n ? x.snap : nullptr});
 +            rows += x.n;
 +        }
 +        if (rows != M_tot) { std::fprintf(stderr, "prefill_super: the slices do not cover the rows\n"); std::exit(8); }
@@ -6853,7 +7605,28 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      // Step 0: embed all S chunks into d_lm_streams (synchronize before reusing pinned h_emb_raw on c > 0)
      for (int c = 0; c < S; ++c) {
          const int off = c * C;
-@@ -3618,7 +4097,31 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
+@@ -3613,12 +4206,57 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
+     static const bool nocopy = std::getenv("NCX_PP_NOCOPY") != nullptr;
+     const int n_stg = (int)pp_stg_groups.size();
+     int next_stg = 0;
++    // The first pp_q groups of a layer (its most used experts) are on their way before its router has run. The others wait for it: an expert that no row chose stays in RAM.
++    static const int used_max = std::getenv("NCX_PP_USED") ? std::atoi(std::getenv("NCX_PP_USED")) : 4096;  // up to this many rows; 0 = copy everything
++    const bool by_use = pp_half && M_tot <= used_max;
++    int use_layer = -1;
++    bool use_known = false;
++    std::vector<int> use_n((size_t)NEXP, 0);
++    std::vector<int> grp_n((size_t)n_stg, -1);  // experts copied for a group; -1 = all of them
++    if (by_use && !h_pp_ids) { CK(cudaMallocHost(&h_pp_ids, (size_t)ncx::PeerExperts::kSuperRows * TOPK * 4)); CK(cudaEventCreate(&ev_pp_ids)); }
++    auto know_use = [&]() {
++        if (use_known) return;
++        CK(cudaEventSynchronize(ev_pp_ids));
++        std::fill(use_n.begin(), use_n.end(), 0);
++        for (int i = 0; i < M_tot * TOPK; ++i) ++use_n[(size_t)h_pp_ids[i]];
++        for (int e = 0; e < NEXP; ++e) { float& u = pp_use[(size_t)use_layer * NEXP + (size_t)e]; u = 0.8f * u + 0.2f * 512.0f * (float)use_n[(size_t)e] / (float)M_tot; }
++        use_known = true;
++    };
+     auto issue_stg = [&]() {
+         if (next_stg >= n_stg) return;
          const int gi = next_stg++;
          const PPStgGroup& grp = pp_stg_groups[(size_t)gi];
          const int h = grp.half;
@@ -6863,13 +7636,18 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
 +            std::vector<void*> to;
 +            std::vector<const void*> from;
 +            std::vector<size_t> len;
++            const bool pick = by_use && grp.moe_slot == use_layer;
++            if (pick) know_use();
 +            for (size_t j = 0; j < grp.gs.size(); ++j) {
 +                const size_t g = (size_t)grp.gs[j], skip = tier.res[g] >= 0 ? ncx::HALF_KEEP : 0;
++                if (pick && !use_n[g % (size_t)NEXP]) continue;
 +                to.push_back(tier.d_pool + pp_borrow_start + (size_t)grp.slots[j] * ncx::HALF_FULL + skip);
 +                from.push_back(tier.h_pin + tier.pin_off[g] + skip);
 +                len.push_back(ncx::HALF_FULL - skip);
 +                tier.fetch_bytes += len.back();
 +            }
++            grp_n[(size_t)gi] = (int)to.size();
++            if (to.empty()) { CK(cudaEventRecord(ev_cp[h], stc)); return; }
 +            cudaMemcpyAttributes attr{};
 +            attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
 +            attr.srcLocHint.type = cudaMemLocationTypeHost;
@@ -6879,14 +7657,14 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
 +                (void)cudaGetLastError();
 +                for (size_t j = 0; j < to.size(); ++j) CK(cudaMemcpyAsync(to[j], from[j], len[j], cudaMemcpyHostToDevice, stc));
 +            }
-+            tier.misses += grp.gs.size();
++            tier.misses += to.size();
 +            CK(cudaEventRecord(ev_cp[h], stc));
 +            return;
 +        }
          if (!nocopy) fetch_experts_batch(grp.gs.data(), grp.slots.data(), (int)grp.gs.size(), stc);
          for (int s : grp.slots) if (s + 1 > pp_stg_used_hi) pp_stg_used_hi = s + 1;
          tier.misses += grp.gs.size();
-@@ -3626,31 +4129,38 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
+@@ -3626,31 +4264,39 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
          CK(cudaEventRecord(ev_cp[h], stc));
      };
  #if !defined(STRATA_USE_HIP)
@@ -6915,6 +7693,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
                      if (l.mixer == 1) run_gdp(l, Tc, true);
 -                    else run_dsa(l.dsa, pos + off, Tc, true);
 +                    else run_dsa(l.dsa, x.pos, Tc, true);
++                    if (x.snap && l.mixer == 1) gdp_snap(l, (size_t)li, x.snap);
                      qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
                  }
 -                if (l.ffn == 1) {
@@ -6934,11 +7713,17 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
              continue;
          }
          // MoE layer: B1 = router + down + mixer for all S chunks in exact sequential order
-@@ -3662,22 +4172,35 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
+@@ -3662,22 +4308,42 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
              nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, Tc, NEXP, H, st);
              nc_moe_router_topk(d_router, l.router_bias, d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK, Tc, NEXP, TOPK, ROUTED_SCALE, true, st);
              nc_bf16_linear(cb, d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H, st);
 -            if (l.mixer) {
++        }
++        if (by_use) {
++            CK(cudaMemcpyAsync(h_pp_ids, d_lm_ids, (size_t)M_tot * TOPK * 4, cudaMemcpyDeviceToHost, st));
++            CK(cudaEventRecord(ev_pp_ids, st));
++            use_layer = l.moe_slot;
++            use_known = false;
 +        }
 +        // the second card's experts need nothing from this layer's mixers: they run beside them
 +        if (pp_half) peer->super_dispatch(l.moe_slot, M_tot, d_lm_ids, d_lm_latent, d_lm_wts, CLAMP, d_pp_land, st);
@@ -6953,6 +7738,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
                  if (l.mixer == 1) run_gdp(l, Tc, true);
 -                else run_dsa(l.dsa, pos + off, Tc, true);
 +                else run_dsa(l.dsa, x.pos, Tc, true);
++                if (x.snap && l.mixer == 1) gdp_snap(l, (size_t)li, x.snap);
                  qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
              }
          }
@@ -6974,10 +7760,15 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
              const int off = c * C;
              const int Tc = std::min(C, M_tot - off);
              ncx::launch_expert_prep(d_lm_latent + (size_t)off * LAT, Tc, xs, st);
-@@ -3696,10 +4219,30 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
+@@ -3696,10 +4362,35 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
              const int h = pp_stg_groups[(size_t)gi].half;
              CK(cudaStreamWaitEvent(st, ev_cp[h], 0));
              const ncx::ExpDesc* d_tab_g = d_pp_stg_tabs + (size_t)gi * NEXP;
++            if (pp_half && grp_n[(size_t)gi] == 0) {  // nobody chose any of them
++                CK(cudaEventRecord(ev_comp[h], st));
++                issue_stg();
++                continue;
++            }
 +            if (pp_half) {
 +                static int fast = 0;  // 0 = not compared yet, 1 = equal to the old converter on real experts, -1 = not equal
 +                const ncx::HalfJob* jobs = (const ncx::HalfJob*)(d_pp_jobs + (size_t)gi * (size_t)pp_per_group);
@@ -7006,7 +7797,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
                  ncx::set_expert_rows(Tc);
                  ncx::launch_expert_pairs(d_tab_g, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
                  ncx::launch_expert_combine_accum(d_tab_g, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
-@@ -3708,6 +4251,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
+@@ -3708,6 +4399,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
              CK(cudaEventRecord(ev_comp[h], st));
              issue_stg();  // inter-layer prefetch: immediately queues gi+2 (next group of this layer or layer l+1)
          }
@@ -7014,7 +7805,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
          // B3 = up projection + shared expert + wide write for all S chunks
          for (int c = 0; c < S; ++c) {
              const int off = c * C;
-@@ -3723,13 +4267,17 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
+@@ -3723,13 +4415,17 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
          }
      }
      d_streams = saved_streams;
@@ -7034,7 +7825,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      if (n_stg > 0) pp_super_had_prev = true;
      CK(cudaGetLastError());
  }
-@@ -3774,7 +4322,7 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
+@@ -3774,7 +4470,7 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
          } else {
              // cudaMemcpy accepts ordinary pageable and mapped PACK sources and performs its own driver staging.
              const uint8_t* src = home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g]
@@ -7043,7 +7834,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
              CK(cudaMemcpy(tier.d_pool + tier.slot_off[(size_t)slot], src, x.bytes, cudaMemcpyHostToDevice));
          }
          tier.fetch_bytes += x.bytes;
-@@ -3958,8 +4506,287 @@ void Engine::enqueue_async_promos(Layer& l, const std::vector<int>& candidates,
+@@ -3958,8 +4654,287 @@ void Engine::enqueue_async_promos(Layer& l, const std::vector<int>& candidates,
      }
  }
  
@@ -7332,7 +8123,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      // sp-moe: a decode step (T <= 8) stages the table and the pair list in PINNED ring buffers: cudaMemcpyAsync from pageable memory is staged by the driver and
      // blocks the host for ~10-20 us each (2 per layer, 28 layers), while the GPU idles behind it. The ring is safe because the host waits for the router ids of every layer
      // (all earlier copies have run by then) and a layer makes at most 3 calls. Prefill groups keep the pageable path (several groups per layer, no wait between them).
-@@ -3985,14 +4812,36 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
+@@ -3985,14 +4960,36 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
          const int g = base_g + e;
          ncx::ExpDesc d = h_tab_meta[(size_t)g];
          d.base = tier.d_pool + tier.slot_off[(size_t)tier.res[(size_t)g]];
@@ -7372,7 +8163,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
          const auto& dm = h_tab_meta[(size_t)base_g];
          ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2);
      }
-@@ -4001,10 +4850,118 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
+@@ -4001,10 +4998,118 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
      ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, npairs, TOPK, CLAMP, d_e8p, xs, st);
  }
  
@@ -7493,7 +8284,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
              std::vector<int> all(pp.res_list);
              all.insert(all.end(), pp.grp.begin(), pp.grp.end());
              pool_group(all, pp.by_e, pp.base_g, T);
-@@ -4016,6 +4973,18 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+@@ -4016,6 +5121,18 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
              tier.slot_g[(size_t)ss] = -1;
          }
          pp.tmp_scratch.clear();
@@ -7512,7 +8303,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
          if (!pp.cjobs.empty()) {
              cpool->wait();
              if (cpu_mapped && T <= 8) {  // sp-moe: the CPU experts wrote into mapped pinned memory; the scatter kernel reads it in place (no H2D behind a promotion on the copy engine)
-@@ -4027,8 +4996,13 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+@@ -4027,8 +5144,13 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                  ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)pp.cjobs.size(), xs.y, st);
              }
          }
@@ -7527,7 +8318,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
          return;
      }
      const int P = T * TOPK;
-@@ -4036,21 +5010,37 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+@@ -4036,21 +5158,37 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
      const bool use_cpu = cpool && decode_like && cpu_experts_on && (cpu_max_pinned > 0 || cpu_max_pageable > 0);  // nc-fastmtp: off while drafting
      const double ht_a = prof ? now_s() : 0;
      if (phase != 3 && phase != 5) {
@@ -7569,7 +8360,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
                  const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
                  ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2);
              }
-@@ -4058,6 +5048,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+@@ -4058,6 +5196,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
              ncx::set_expert_rows(T);
              ncx::launch_expert_pairs(d_tab_all + (size_t)l.moe_slot * NEXP, d_topk_ids, nullptr, P, TOPK, CLAMP, d_e8p, xs, st);
          }
@@ -7577,7 +8368,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
          if (phase == 1) return;  // request only: the host waits for the ids in phase 3, after the mixer and the shared expert are queued
          if (phase == 4) {  // speculative first half (ov path): the combine is queued as if no expert missed; the host checks the ids in phase 5 and only a layer with a miss repeats it
              ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
-@@ -4065,7 +5056,14 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+@@ -4065,7 +5204,14 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
          }
          CK(cudaEventSynchronize(ev_ids));
      } else {
@@ -7593,7 +8384,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      }
      const double ht_b = prof ? now_s() : 0;
      const int base_g = l.moe_slot * NEXP;
-@@ -4074,8 +5072,23 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+@@ -4074,8 +5220,23 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
      if (by_e.empty()) by_e.resize(NEXP);
      for (int e : pp.touched) by_e[(size_t)e].clear();
      pp.touched.clear();
@@ -7617,7 +8408,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
          if (peer && peer_own1[(size_t)(base_g + e)]) continue;
          auto& v = by_e[(size_t)e];
          if (v.empty()) pp.touched.push_back(e);
-@@ -4085,11 +5098,18 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+@@ -4085,11 +5246,18 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
      if (decode_like && (pool_heat || async_promo)) {
          if (l.moe_slot == 0) {
              heat_rows += T;
@@ -7637,7 +8428,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      if (use_cpu && async_promo) {
          std::vector<int> non_pinned, pinned_miss;
          for (int e = 0; e < NEXP; ++e) {
-@@ -4097,6 +5117,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+@@ -4097,6 +5265,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
              const int g = base_g + e;
              if (tier.res[(size_t)g] >= 0) { resident.push_back(e); continue; }
              if (source_home(g) == HOME_PINNED) pinned_miss.push_back(e);
@@ -7645,7 +8436,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
              else non_pinned.push_back(e);
          }
          // Coldest misses compute in place on CPU (zero PCIe stall); overflow hottest misses (if any) go to GPU copy+compute.
-@@ -4117,10 +5138,30 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+@@ -4117,10 +5286,30 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
              if (by_e[(size_t)e].empty()) continue;
              if (tier.res[(size_t)(base_g + e)] >= 0) { resident.push_back(e); continue; }
              // a miss: computed in place on the CPU from the RAM slab; an expert that keeps missing is promoted into VRAM
@@ -7677,7 +8468,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      auto run_group = [&](const std::vector<int>& experts) { pool_group(experts, by_e, base_g, T); };
      // sp-pp-pool: a prefill chunk issues the copies of its first two groups of missing experts BEFORE anything else is launched (they run on the copy engine while the mixer / the resident experts compute)
      const bool pf_pipe = !decode_like && pool_overlap && tier.nscratch >= 2 && !missing.empty();
-@@ -4171,7 +5212,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+@@ -4171,7 +5360,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
      // resident experts first: no copies
      if (!resident.empty()) {
          for (int e : resident) { tier.last[(size_t)tier.res[(size_t)(base_g + e)]] = tier.clock++; ++tier.hits; }
@@ -7689,7 +8480,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
          else if (phase == 3 && pool_fuse && decode_like) pp.res_list = resident;  // launched together with the promoted misses in phase 2 (one launch pair, no idle wait for the copies)
          else run_group(resident);
      }
-@@ -4191,7 +5235,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+@@ -4191,7 +5383,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
              const TierHome home = source_home(g);
              const uint8_t* slab = home == HOME_PINNED ? tier.h_pin + tier.pin_off[(size_t)g]
                                    : home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g]
@@ -7698,7 +8489,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
              if (home == HOME_PACK) {
                  ++tier.ssd_reads;
                  ncx_prefetch_mmap(slab, x.bytes);
-@@ -4199,7 +5243,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+@@ -4199,7 +5391,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
              for (int p : by_e[(size_t)e]) {
                  ncx::NcxCpuExpertJob j;
                  j.slab = slab;
@@ -7707,7 +8498,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
                  j.w2off = h_tab_meta[(size_t)g].w2off;
                  j.c1 = h_tab_meta[(size_t)g].c1;
                  j.c2 = h_tab_meta[(size_t)g].c2;
-@@ -4222,10 +5266,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+@@ -4222,10 +5414,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
          for (int e : resident) protect[(size_t)tier.res[(size_t)(base_g + e)]] = 1;
          pp.grp.clear();
          pp.tmp_scratch.clear();
@@ -7721,7 +8512,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
              if (s < 0) {
                  const int ss = tier.nhot + (int)pp.tmp_scratch.size();
                  if (ss < tier.nslots) {
-@@ -4235,8 +5280,28 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+@@ -4235,8 +5428,28 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                      pp.tmp_scratch.push_back(ss);
                      ++tier.misses;
                      pp.grp.push_back(e);
@@ -7750,7 +8541,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
                  std::fprintf(stderr, "expert pool deadlock (overlap)\n");
                  std::exit(7);
              }
-@@ -4253,6 +5318,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+@@ -4253,6 +5466,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                          pp.tmp_scratch.push_back(ss);
                          ++tier.misses;
                          pp.grp.push_back(e);
@@ -7759,7 +8550,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
                          continue;
                      }
                  }
-@@ -4270,10 +5337,14 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+@@ -4270,10 +5485,14 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
              tier.last[(size_t)s] = tier.clock++;
              ++tier.misses;
              pp.grp.push_back(e);
@@ -7774,7 +8565,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
          pp.base_g = base_g;
          pp.active = true;
          if (prof) { ht_sync += ht_b - ht_a; ht_host += now_s() - ht_b; ++ht_n; }
-@@ -4412,8 +5483,28 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+@@ -4412,8 +5631,28 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
  }
  
  void Engine::reset() {
@@ -7803,7 +8594,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      if (stc) CK(cudaStreamSynchronize(stc));
      std::fill(promo_pending.begin(), promo_pending.end(), 0);
      if (!tier.heat.empty()) {
-@@ -4450,7 +5541,42 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
+@@ -4450,7 +5689,49 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
      pmark("g_pre");
      auto run_in = [&](bf16* dst) {
          if (g.split_in) {
@@ -7833,8 +8624,15 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
 +                        pred_request(*res_wait, T);
 +                        res_wait = nullptr;
 +                    }
-+                    int off = 0;
-+                    for (int p = 0; p < 6; ++p) {
++                    int off = 0, tc[6], tn[6], to[6], nt = 0;
++                    const uint8_t* tr[6];
++                    for (int p = 0, o = 0; p < 6; o += ns[p++]) {
++                        if (p == 1) continue;
++                        const bool rest = g.tail_one && p == 3;
++                        tc[nt] = codes[p]; tr[nt] = raws[p]; tn[nt] = rest ? DG + DD + DB : ns[p]; to[nt++] = o;
++                        if (rest) break;
++                    }
++                    if (!ncx::launch_gemv_iq_together(tc, tr, tn, to, nt, xq, xd, T, H, GDP_FUSED, dst, st)) for (int p = 0; p < 6; ++p) {
 +                        if (g.tail_one && p == 3) { ncx::launch_gemv_iq_prepared(codes[3], raws[3], xq, xd, T, DG + DD + DB, H, GDP_FUSED, off, dst, st); break; }
 +                        if (p != 1) ncx::launch_gemv_iq_prepared(codes[p], raws[p], xq, xd, T, ns[p], H, GDP_FUSED, off, dst, st);
 +                        off += ns[p];
@@ -7846,7 +8644,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
              if (T <= 8 && g.w_in_parts[0].is_iq() && g.w_in_parts[1].is_iq() && g.w_in_parts[2].is_iq() &&
                  g.w_in_parts[3].is_iq() && g.w_in_parts[4].bf && g.w_in_parts[5].bf) {
                  const int codes[4] = {g.w_in_parts[0].code, g.w_in_parts[1].code, g.w_in_parts[2].code, g.w_in_parts[3].code};
-@@ -4483,8 +5609,23 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
+@@ -4483,8 +5764,23 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
      if (rec_commit) {
          run_in(g.ver_fused);
          pmark("g_in");
@@ -7872,7 +8670,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
          pmark("g_ver_ro");
          if (skip_wo) return;
          qlin(g.wo, d_gdp_onorm, T, d_mixer);
-@@ -4610,7 +5751,10 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
+@@ -4610,7 +5906,10 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
      pmark("dsa_idx");
      if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
      static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
@@ -7884,7 +8682,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
          const size_t need_split_slots = (T <= 8) ? (size_t)T * 32 : ((T <= 16 && p0 + T >= 512) ? (size_t)T * 4 : (size_t)T);
          if (!d_split_o || !d_split_ml || need_split_slots > split_slots_cap) {
              std::fprintf(stderr, "[ncx] FATAL: MQA fallback split scratch insufficient (T=%d, p0=%d, pp_on=%d, need=%zu, cap=%zu, ptrs=%p/%p)\n",
-@@ -4626,19 +5770,145 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
+@@ -4626,19 +5925,145 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
      qlin(d.wo, d_dsa_o, T, d_mixer);
  }
  
@@ -8033,7 +8831,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      if (peer) peer->begin_token(T, CLAMP);  // direct mode: the peer card runs the whole step as one graph, handshakes by mailbox
      embed_rows(ids, T);
      nc_embed_to_wide_streams(d_emb, d_streams, T, H, R, st);
-@@ -4669,8 +5939,24 @@ void Engine::forward(const int* ids, int T) {
+@@ -4669,8 +6094,25 @@ void Engine::forward(const int* ids, int T) {
      bool ffn_in_ready = false;
      auto mixer_body = [&](Layer& l, bool fuse_ffn_read) {
          if ((dbgp & 4) && l.mixer == 1) return;
@@ -8045,6 +8843,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
 +                nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, x.n, H, R, EPS, st, pack.is_gguf, nullptr);
 +                if (l.mixer == 1) run_gdp(l, x.n, true);
 +                else run_dsa(l.dsa, x.pos, x.n, true);
++                if (x.snap && l.mixer == 1) gdp_snap(l, (size_t)(&l - L.data()), x.snap);
 +                qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), x.n, false, l.a_write, l.a_ret, d_mixer, nullptr);
 +            }
 +            d_streams = all;
@@ -8058,7 +8857,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
          else run_dsa(l.dsa, pos, T, true);
          if (rd_wait) CK(cudaStreamWaitEvent(st, ev_rd, 0));  // the routed branch has finished reading the streams
          const QLin& wo = (l.mixer == 1) ? l.gdp.wo : l.dsa.wo;
-@@ -4722,7 +6008,26 @@ void Engine::forward(const int* ids, int T) {
+@@ -4722,7 +6164,26 @@ void Engine::forward(const int* ids, int T) {
          }
      };
      const bool direct_pin_ok = tier.direct_pin && T <= 8 && !pp_on && !peer && taps_dir.empty() && !sub_cb;
@@ -8085,7 +8884,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
          hts(0);
          sh_early_done = false;
          normed_ready = false;
-@@ -4730,7 +6035,8 @@ void Engine::forward(const int* ids, int T) {
+@@ -4730,7 +6191,8 @@ void Engine::forward(const int* ids, int T) {
          // nc-fastmtp: the routed experts read the PRE-mixer residual (ShortcutMoE), so a decode window runs the mixer on a second stream
          // beside the router / host id round trip / experts / up projection (BW-big entry of the arch table; NCX_OVERLAP=0 turns it off)
          const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && !peer && ((!tier.full && !direct_pin_ok) || overlap_in_graphs);
@@ -8095,7 +8894,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
          const bool spec_tail = spec_on && ov && !tier.full && !direct_pin_ok && early_on && d_tab_all && taps_dir.empty();
          const bool fuse_mix_ffn = use_wstep && l.mixer != 0 && ((ov && sh_early_on) || (!ov && (l.ffn == 1 || l.ffn == 2)));
          // sp-trunk: L2 warm-up of the next layer's weights on a side stream (decode only), joined at the end of this layer
-@@ -4779,7 +6085,7 @@ void Engine::forward(const int* ids, int T) {
+@@ -4779,7 +6241,7 @@ void Engine::forward(const int* ids, int T) {
                      pf_qlin(L[li + 1].gdp.w_in, true);
                  }
              }
@@ -8104,7 +8903,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
              if ((pfm & 8) && li + 1 < L.size())  // the small matrices of the next layer (wo, router gate, down, up: < 8 MiB each)
                  for (auto& r : L[li + 1].pf) if (r.second < ((size_t)8 << 20)) ncx::launch_l2_prefetch(r.first, r.second, d_pf_sink, pfb, stp);
              if ((pfm & 16) && li + 1 < L.size())
-@@ -4807,7 +6113,7 @@ void Engine::forward(const int* ids, int T) {
+@@ -4807,7 +6269,7 @@ void Engine::forward(const int* ids, int T) {
                          std::swap(st, st2);
                      }
                  }
@@ -8113,7 +8912,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
              } else {
              if (use_wstep) {
                  if (l.mixer != 0) {
-@@ -4842,7 +6148,7 @@ void Engine::forward(const int* ids, int T) {
+@@ -4842,7 +6304,7 @@ void Engine::forward(const int* ids, int T) {
              }
              if (!(dbgp & 16)) {
              bf16_linear(d_shortcut, l.gate, d_router, T, NEXP, H);
@@ -8122,7 +8921,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
              }
              }
              pmark("moe_router");
-@@ -4851,13 +6157,14 @@ void Engine::forward(const int* ids, int T) {
+@@ -4851,13 +6313,14 @@ void Engine::forward(const int* ids, int T) {
              else if (!fr && !(dbgp & 16)) bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
              if (peer) {
                  peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
@@ -8139,7 +8938,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
                      const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
                      ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2);
                  }
-@@ -4938,8 +6245,10 @@ void Engine::forward(const int* ids, int T) {
+@@ -4938,8 +6401,10 @@ void Engine::forward(const int* ids, int T) {
                  if (T <= 8) run_moe_pool(l, T, 2);  // one launch of the resident + promoted experts after the copies, CPU experts, combine (a prefill chunk did all of it in phase 3)
                  hts(5);
                  pmark("moe_experts");
@@ -8152,7 +8951,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
                  pmark("moe_norm_up");
              }
              if (peer) {
-@@ -5030,9 +6339,10 @@ void Engine::forward(const int* ids, int T) {
+@@ -5030,9 +6495,10 @@ void Engine::forward(const int* ids, int T) {
      if (pf_pending) { CK(cudaStreamWaitEvent(st, ev_pfj, 0)); pf_pending = false; }
      if (use_wstep) flush_wstep(readout, final_norm, d_final_h, nullptr, nullptr, nullptr);
      else nc_wide_read_rmsnorm(d_streams, readout, final_norm, d_final_h, T, H, R, EPS, st, pack.is_gguf, nullptr);
@@ -8164,7 +8963,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      if (tl_on && T == 1 && !tl_ev.empty()) {
          CK(cudaStreamSynchronize(st));
          CK(cudaStreamSynchronize(st2));
-@@ -5068,16 +6378,44 @@ void Engine::forward(const int* ids, int T) {
+@@ -5068,16 +6534,44 @@ void Engine::forward(const int* ids, int T) {
  void Engine::logits(int row0, int n) {
      static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;
      if ((dbg_skip & 2) && n == 1) return;
@@ -8210,7 +9009,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
  #include "ncx_tkbench.inc"
  #include "ncx_peer_engine.inc"
  
-@@ -5226,7 +6564,7 @@ int main(int argc, char** argv) {
+@@ -5226,7 +6720,7 @@ int main(int argc, char** argv) {
          cudaSetDeviceFlags(fl);
      }
      int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
@@ -8219,7 +9018,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      std::string predict_arg;
      int spec_arg = -1;
      bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
-@@ -5255,6 +6593,7 @@ int main(int argc, char** argv) {
+@@ -5255,6 +6749,7 @@ int main(int argc, char** argv) {
  #if defined(STRATA_USE_HIP)
      if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
  #endif
@@ -8227,7 +9026,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;
      bool info_kv = false;
      bool vision_gpu = false;
-@@ -5290,14 +6629,17 @@ int main(int argc, char** argv) {
+@@ -5290,14 +6785,17 @@ int main(int argc, char** argv) {
          else if (a == "--prompts") prompts = nx();
          else if (a == "--out") out = nx();
          else if (a == "--teacher-dir") teacher_dir = nx();
@@ -8246,7 +9045,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
          else if (a == "--vision-mode") vision_mode = nx();
          else if (a == "--image") image_path = nx();
          else if (a == "--ids-file") ids_file = nx();
-@@ -5404,6 +6746,41 @@ int main(int argc, char** argv) {
+@@ -5404,6 +6902,41 @@ int main(int argc, char** argv) {
      e.vram_cap1_gib = vram_cap1;
      e.ram_gib = ram_gib_arg;
      e.want_golden = (cmd == "golden");
@@ -8288,7 +9087,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
      if (cmd == "image" && (vision_pack.empty() || image_path.empty() || ids_file.empty())) {
          std::fprintf(stderr, "image needs --vision, --image, --ids-file\n");
          return 1;
-@@ -5491,6 +6868,13 @@ int main(int argc, char** argv) {
+@@ -5491,6 +7024,14 @@ int main(int argc, char** argv) {
          g_serve_spec = spec_arg >= 0 ? spec_arg : (e.peer_pool ? (local_covered_hit >= 0.40 ? 1 : 0) : ((covered_hit >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0));
          if (g_serve_spec) gdp_hist_setup(e);
          std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%, expected hit mass %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered, 100.0 * covered_hit);
@@ -8297,12 +9096,14 @@ diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx
 +            std::string eerr;
 +            const bool see = !eyes_path.empty() && eyes.open(eyes_path, eerr);
 +            if (!eyes_path.empty() && !see) std::fprintf(stderr, "[eyes] pictures are off: %s\n", eerr.c_str());
-+            return run_serve_multi(e, tmax, parallel_arg, max_ckpts_arg, conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg, sys_cache_mib_arg, see ? &eyes : nullptr);
++            return run_serve_multi(e, tmax, parallel_arg, max_ckpts_arg, conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg, sys_cache_mib_arg, see ? &eyes : nullptr,
++                                   std::string("ncx ") + NCX_VERSION + " model " + model + " " + std::to_string((unsigned long long)std::filesystem::file_size(model)) + " draft " + dmtp_path + " eyes " + (see ? eyes_path : std::string()));
 +        }
          return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
                               conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
      }
 diff --git a/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh b/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh
+index dc8d029b93b53e3d7a082e7f80fa901c8bdbc6b2..97ef580826e83c01ef7b1da21788470b6edd0822 100644
 --- a/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh
 +++ b/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh
 @@ -633,6 +633,7 @@ __global__ void __launch_bounds__(32) k_mtp_proxy_quant_x(
@@ -8313,6 +9114,22 @@ diff --git a/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh b/engine/src/nemochonk
      const int lane = threadIdx.x; // 0..31
  
      float v[4];
+@@ -806,11 +807,11 @@ __global__ void __launch_bounds__(512) k_mtp_proxy_rescore(
+     __shared__ int32_t s_best_tok;
+     __shared__ int32_t s_best_row;
+ 
+-    // Each lane holds up to 10 strided candidates from the warp's stripe (1040*4 / 512 = 8.125 -> <= 9 per lane)
+-    float lv[10];
+-    int32_t lr[10];
++    // Each lane holds up to 18 strided candidates from the warp's stripe (2064*4 / 512 = 16.125 -> <= 17 per lane)
++    float lv[18];
++    int32_t lr[18];
+     int nloc = 0;
+-    for (int idx = tid; idx < total_cands && nloc < 10; idx += 512) {
++    for (int idx = tid; idx < total_cands && nloc < 18; idx += 512) {
+         lv[nloc] = cand_val[idx];
+         lr[nloc] = cand_row[idx];
+         ++nloc;
 @@ -1055,6 +1056,532 @@ __global__ void __launch_bounds__(512) k_mtp_proxy_rescore(
      }
  }
@@ -8466,11 +9283,11 @@ diff --git a/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh b/engine/src/nemochonk
 +    __shared__ int32_t s_best_tok;
 +    __shared__ int32_t s_best_row;
 +
-+    // Each lane holds up to 10 strided candidates from the warp's stripe (1040*4 / 512 = 8.125 -> <= 9 per lane)
-+    float lv[10];
-+    int32_t lr[10];
++    // Each lane holds up to 18 strided candidates from the warp's stripe (2064*4 / 512 = 16.125 -> <= 17 per lane)
++    float lv[18];
++    int32_t lr[18];
 +    int nloc = 0;
-+    for (int idx = tid; idx < total_cands && nloc < 10; idx += 512) {
++    for (int idx = tid; idx < total_cands && nloc < 18; idx += 512) {
 +        lv[nloc] = cand_val[idx];
 +        lr[nloc] = cand_row[idx];
 +        ++nloc;
@@ -8848,9 +9665,10 @@ diff --git a/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh b/engine/src/nemochonk
                             const int32_t* d_dvocab, const uint4* proxy_codes, const __half2* proxy_scales,
 diff --git a/engine/src/nemochonk/ncx/ncx_multi.inc b/engine/src/nemochonk/ncx/ncx_multi.inc
 new file mode 100644
+index 0000000000000000000000000000000000000000..5ad06a8c31b08712f6ce6f95aeeb1606f95dccf1
 --- /dev/null
 +++ b/engine/src/nemochonk/ncx/ncx_multi.inc
-@@ -0,0 +1,1552 @@
+@@ -0,0 +1,1705 @@
 +// ncx_multi.inc - `ncx serve --parallel N`: up to N conversations at once, their rows in ONE pass through the model.
 +// Included by ncx_main.cu after ncx_serve.inc.
 +//
@@ -8955,6 +9773,8 @@ new file mode 100644
 +        }
 +    }
 +};
++
++#include "ncx_conv_disk.inc"
 +
 +struct NcxReq {
 +    std::vector<int> pics, plain;         // the numbers of its pictures; its ids as they came ([IMG] = 10), for the word guesses
@@ -9504,13 +10324,14 @@ new file mode 100644
 +}
 +
 +// ---- the server ----------------------------------------------------------------------------------------------------------------------
-+static int run_serve_multi(Engine& e, int tmax, int n_seats, int max_ckpts, int conv_mib, int conv_slots, int conv_min, int prefix_mib, NcxEyes* eyes) {
++static int run_serve_multi(Engine& e, int tmax, int n_seats, int max_ckpts, int conv_mib, int conv_slots, int conv_min, int prefix_mib, NcxEyes* eyes, const std::string& files) {
 +    tmax = ncx::clamp_prefill_tmax(tmax, e.Tmax);
 +    max_ckpts = std::max(2, std::min(max_ckpts, 6));
 +    conv_min = std::max(16, conv_min);
 +    auto env_num = [](const char* k, double d) { const char* x = std::getenv(k); return x ? std::atof(x) : d; };
 +    const double share = std::min(0.9, std::max(0.0, env_num("NCX_READ_SHARE", 0.5)));  // the writers' part of the time while a prompt is read
 +    const int piece = std::max(512, (int)env_num("NCX_READ_PIECE", 8192));               // largest piece of a prompt while others write
++    const int read_super = std::min((int)ncx::PeerExperts::kSuperRows, std::max(512, (int)env_num("NCX_READ_SUPER", 8192)));  // largest pass while nobody writes
 +    const double idle_s = env_num("NCX_SEAT_IDLE_S", 8.0);
 +    const int gather_ms = (int)env_num("NCX_GATHER_MS", 20);                               // how long to wait for prompts that come with this one (0: not at all)
 +    const bool read_many = env_num("NCX_READ_MANY", 1) != 0;                              // prompts of several conversations in one pass
@@ -9563,6 +10384,18 @@ new file mode 100644
 +    std::vector<std::unique_ptr<NcxParkedConv>> parked, prefixes;
 +    size_t parked_b = 0, prefix_b = 0;
 +    uint64_t clock = 0;
++    // conversations nobody continues for a while go to the SSD (ncx_conv_disk.inc); the RAM cache is then only as large as NCX_CONV_RAM_MIB
++    NcxDiskChats disk;
++    const double disk_idle_s = env_num("NCX_CONV_IDLE_S", 120);
++    const size_t disk_min = (size_t)std::max(16.0, env_num("NCX_CONV_MIN", 1024));  // shorter ones are read again just as fast
++    if (const char* dir = std::getenv("NCX_CONV_DIR")) if (*dir && conv_mib > 0 && !e.df2_loaded) {
++        char k[160];
++        std::snprintf(k, sizeof k, " kv %d %d %d state %zu draft %d %d", (int)e.kv_type, (int)ATT_HD, (int)IDX_HD, (size_t)ncx_ckpt_layer_bytes(), e.mtp.loaded ? 1 : 0, e.mtp.W_mtp);
++        disk.open(dir, env_num("NCX_CONV_GB", 8), env_num("NCX_CONV_KEEP_FREE_GB", 30), env_num("NCX_CONV_DAYS", 7), files + k, pics);
++        if (disk.on) (void)mallopt(M_MMAP_THRESHOLD, 4 << 20);  // what a conversation held goes back to the system at once
++    }
++    const size_t conv_most = (size_t)std::max(0, conv_mib) << 20;
++    const size_t conv_cap = disk.on ? std::min(conv_most, (size_t)std::max(0.0, env_num("NCX_CONV_RAM_MIB", 1024)) << 20) : conv_most;
 +    std::deque<std::unique_ptr<NcxReq>> waiting;
 +    NcxRowCands cands;
 +    cands.init();
@@ -9572,7 +10405,7 @@ new file mode 100644
 +
 +    auto is_prefix = [](const std::vector<int>& a, const std::vector<int>& b) { return a.size() <= b.size() && ncx_lcp(a, b, a.size()) == a.size(); };
 +    // ---- the conversations in host RAM (all of these work on the bound seat) ----
-+    auto add_ckpt = [&](NcxSeat& s) {
++    auto add_ckpt = [&](NcxSeat& s, const uint8_t* snap = nullptr) {
 +        if (e.pos < 16 || s.live.size() < (size_t)e.pos) return;
 +        for (auto& c : s.cks) if (c.toks.size() == (size_t)e.pos && is_prefix(c.toks, s.live)) { c.used = ++clock; return; }
 +        if ((int)s.cks.size() >= max_ckpts) {
@@ -9582,17 +10415,21 @@ new file mode 100644
 +        }
 +        NcxCkpt c;
 +        c.toks.assign(s.live.begin(), s.live.begin() + e.pos);
-+        ncx_ckpt_save(e, c);
++        ncx_ckpt_save(e, c, snap);
 +        c.used = ++clock;
 +        s.cks.push_back(std::move(c));
 +    };
 +    auto prune = [&](NcxSeat& s) {
 +        for (size_t i = 0; i < s.cks.size();) { if (!is_prefix(s.cks[i].toks, s.live)) s.cks.erase(s.cks.begin() + (long)i); else ++i; }
 +    };
++    auto seated = [&](const NcxParkedConv& p) { for (auto& s : seats.v) if (is_prefix(p.toks, s->live)) return true; return false; };  // a seat has it, and more
++    auto to_disk = [&](std::unique_ptr<NcxParkedConv> p) {
++        if (disk.on && p->toks.size() >= disk_min && !disk.has(p->toks) && !seated(*p)) (void)disk.put(std::shared_ptr<NcxParkedConv>(std::move(p)), conv_most);
++    };
 +    auto park = [&](NcxSeat& s, const NcxParkedConv* protect) {
-+        const size_t len = (size_t)e.pos, cap = (size_t)std::max(0, conv_mib) << 20;
++        const size_t len = (size_t)e.pos, cap = conv_cap;
 +        if (!cap || e.pos < conv_min || s.live.size() < len) return;
-+        for (auto& p : parked) if (p->toks.size() == len && is_prefix(p->toks, s.live)) { p->used = ++clock; return; }
++        for (auto& p : parked) if (p->toks.size() == len && is_prefix(p->toks, s.live)) { p->used = ++clock; p->at = now_s(); return; }
 +        for (size_t i = 0; i < parked.size();) {  // an older copy of the same conversation
 +            NcxParkedConv& p = *parked[i];
 +            const size_t pl = p.prompt_len > 0 ? (size_t)p.prompt_len : 0;
@@ -9600,18 +10437,27 @@ new file mode 100644
 +            if (&p != protect && old) { parked_b -= p.total_bytes(); parked.erase(parked.begin() + (long)i); } else ++i;
 +        }
 +        const size_t need = ncx_park_need_bytes(e, e.pos, s.live, no_imgs, s.cks);
-+        if (need > cap) return;
++        auto straight = [&]() {  // no place in RAM: to the SSD at once
++            if (!disk.on || len < disk_min || disk.pending_b + need > conv_most) return;
++            std::unique_ptr<NcxParkedConv> p(new NcxParkedConv());
++            ncx_park_save(e, *p, s.live, no_imgs, s.cks);
++            p->prompt_len = (s.live_prompt_len > 0 && (size_t)s.live_prompt_len <= len) ? s.live_prompt_len : (int)len;
++            if (!disk.has(p->toks)) (void)disk.put(std::shared_ptr<NcxParkedConv>(std::move(p)), conv_most);
++        };
++        if (need > cap) { straight(); return; }
 +        while ((int)parked.size() >= conv_slots || parked_b + need > cap) {
 +            size_t k = parked.size();
 +            for (size_t i = 0; i < parked.size(); ++i) if (parked[i].get() != protect && (k == parked.size() || parked[i]->used < parked[k]->used)) k = i;
-+            if (k == parked.size()) return;
++            if (k == parked.size()) { straight(); return; }
 +            parked_b -= parked[k]->total_bytes();
++            to_disk(std::move(parked[k]));
 +            parked.erase(parked.begin() + (long)k);
 +        }
 +        std::unique_ptr<NcxParkedConv> p(new NcxParkedConv());
 +        ncx_park_save(e, *p, s.live, no_imgs, s.cks);
 +        p->prompt_len = (s.live_prompt_len > 0 && (size_t)s.live_prompt_len <= len) ? s.live_prompt_len : (int)len;
 +        p->used = ++clock;
++        p->at = now_s();
 +        parked_b += p->total_bytes();
 +        parked.push_back(std::move(p));
 +    };
@@ -9704,6 +10550,11 @@ new file mode 100644
 +        for (auto& s : seats.v) if (!s->req && s->mapped) for (auto& c : s->cks) if (better(c)) { best = &c; best_seat = s.get(); }
 +        for (auto& p : parked) for (auto& c : p->ckpts) if (better(c)) { best = &c; from = p.get(); best_seat = nullptr; }
 +        for (auto& p : prefixes) for (auto& c : p->ckpts) if (better(c)) { best = &c; from = p.get(); best_seat = nullptr; }
++        for (auto& j : disk.pending) for (auto& c : j->p->ckpts) if (better(c)) { best = &c; from = j->p.get(); best_seat = nullptr; }
++        size_t on_disk = 0, disk_pc = 0;
++        const bool fetch = disk.on && disk.find(r.ids, (best ? best->toks.size() : 0) + 255, on_disk, disk_pc);  // fewer words are read again just as fast
++        if (fetch) best_seat = nullptr;
++        std::unique_ptr<NcxParkedConv> fetched;
 +        NcxSeat* s = best_seat;
 +        if (!s) for (auto& x : seats.v) if (!x->req && x->mapped && x->live.empty()) { s = x.get(); break; }
 +        if (!s) for (auto& x : seats.v) if (!x->req && x->mapped && (!s || x->idle_since < s->idle_since)) s = x.get();
@@ -9721,6 +10572,11 @@ new file mode 100644
 +        seats.bind(*s);
 +        const double t0 = now_s();
 +        r.t0 = t0;
++        if (fetch) {
++            fetched = disk.load(on_disk);
++            if (fetched) { for (auto& c : fetched->ckpts) if (c.toks.size() == disk_pc) { best = &c; from = fetched.get(); } }
++            else if (!from) best = nullptr;  // it was in a seat, which may be the one that is taken now
++        }
 +        r.h0 = e.tier.hits; r.m0 = e.tier.misses;
 +        r.mtp_live = e.mtp.loaded && g_serve_spec;
 +        const int n = (int)r.ids.size();
@@ -9735,6 +10591,7 @@ new file mode 100644
 +            prune(*s);
 +        } else if (best) {
 +            from->used = ++clock;
++            from->at = now_s();
 +            park(*s, from);
 +            if (!grow(*s, (int)best->toks.size() + 64, from)) {
 +                std::printf("ERR %d no_card_memory this conversation does not fit beside the others right now\nDONE %d 0 %d 0.00 0.00 cancel 0 0 0 0 0\n", r.rid, r.rid, n);
@@ -9755,7 +10612,7 @@ new file mode 100644
 +            for (const auto& c : from->ckpts) if (c.toks.size() <= (size_t)r.reused && is_prefix(c.toks, s->live)) { keep.push_back(c); keep.back().used = ++clock; }
 +            s->cks.swap(keep);
 +            while ((int)s->cks.size() > max_ckpts) s->cks.erase(s->cks.begin());
-+            std::fprintf(stderr, "[seats] %d tokens back from RAM (%.0f MiB) in %.0f ms\n", r.reused, b / 1048576.0, 1e3 * (now_s() - t0));
++            std::fprintf(stderr, "[seats] %d tokens back from %s (%.0f MiB) in %.0f ms\n", r.reused, fetched ? "the SSD" : "RAM", b / 1048576.0, 1e3 * (now_s() - t0));
 +        } else {
 +            park(*s, nullptr);
 +            e.reset();
@@ -9819,12 +10676,12 @@ new file mode 100644
 +        CK(cudaStreamSynchronize(e.st));
 +        return 0;
 +    };
-+    auto keep_state = [&](NcxSeat& s) {
++    auto keep_state = [&](NcxSeat& s, const uint8_t* snap = nullptr) {
 +        NcxReq& r = *s.req;
 +        if (r.o % 4096 != 0 && r.o != r.pre_tail && r.o != r.sys_end) return;
 +        std::vector<int> all(s.live);
 +        s.live.resize((size_t)r.o);
-+        add_ckpt(s);
++        add_ckpt(s, snap);
 +        if (r.o == r.sys_end) pin_prefix(s);
 +        s.live = std::move(all);
 +    };
@@ -9839,7 +10696,7 @@ new file mode 100644
 +        static const bool shrunk_ok = std::getenv("NCX_PEER_SHRUNK_MTP") && std::atoi(std::getenv("NCX_PEER_SHRUNK_MTP")) != 0;
 +        const size_t local = e.pack.experts.size() > (size_t)e.peer_expert_count ? e.pack.experts.size() - (size_t)e.peer_expert_count : 1;
 +        const bool shrunk = e.peer_pool && (size_t)e.tier.nhot_active * 4 < local;
-+        r.S->cfg.use_mtp = r.mtp_live && e.acfg.spec_mtp && (!shrunk || shrunk_ok);
++        r.S->cfg.use_mtp = r.mtp_live && e.acfg.spec_mtp && (!shrunk || shrunk_ok || ncx_lend.bytes);
 +        r.S->cfg.rho0 = e.acfg.spec_rho0;
 +        r.S->cfg.max_t = e.acfg.spec_max_t;
 +        r.S->set_prediction(r.pred);
@@ -9884,7 +10741,7 @@ new file mode 100644
 +    // Which prompts to read in one pass. Every pass brings the experts to the card once, whatever it reads: more prompts in it save whole passes, but the short ones wait for the
 +    // rows of the long ones. v is sorted by rows; the first k together and the rest one by one, for the k with the least waiting in all (the writers wait too)
 +    // (measured 26 December: 273 rows 0.74 s, 1188 1.70, 2376 1.90, 3122 2.10, 5884 2.53, 7611 3.15: once the experts cross, a row more costs next to nothing)
-+    auto pass_s = [&](int n) { return n <= tmax ? 0.45 + 0.00105 * n : 1.40 + 0.00022 * n; };
++    auto pass_s = [&](int n) { return n <= tmax ? 0.45 + 0.00105 * n : 1.15 + 0.00025 * n; };  // short texts bring only the experts they use
 +    auto together = [&](const std::vector<int>& v, size_t writers) -> size_t {
 +        size_t best = 1;
 +        double least = 1e30;
@@ -9898,24 +10755,51 @@ new file mode 100644
 +        }
 +        return best;
 +    };
-+    auto read_together = [&](std::vector<NcxSeat*> R, bool others, size_t writers) -> bool {  // false: nothing done, one prompt at a time is the better way
-+        if (!read_many || R.size() < 2) return false;
-+        struct P { NcxSeat* s; int n, r0, y; };
-+        std::vector<P> v;
-+        const int cap = others ? piece : (int)ncx::PeerExperts::kSuperRows;
-+        for (NcxSeat* s : R) {
-+            const NcxReq& r = *s->req;
-+            const int rows = std::min({left(r), cap, 8192 - r.o % 8192});
-+            if (rows >= 16) v.push_back({s, rows, 0, -1});
++    // One pass for the prompts of several conversations, and for the pieces of one prompt: its state is kept at the end of the system prompt and at every 8192 tokens, and
++    // the experts cross the slot once for all of them. The pieces are read as they would be one after the other; the pass saves the recurrent states at each cut.
++    const bool read_cuts = env_num("NCX_READ_CUTS", 1) != 0;
++    std::vector<uint8_t*> snaps;  // pinned
++    size_t n_gdp = 0;
++    for (const auto& l : e.L) n_gdp += l.mixer == 1;
++    auto pieces = [&](const NcxReq& r, int cap) {
++        std::vector<int> v;
++        const int end = std::min(r.o + cap, r.pre_tail > r.o ? r.pre_tail : (int)r.ids.size());
++        for (int o = r.o; o < end;) {
++            int to = std::min(end, (o / 8192 + 1) * 8192);
++            if (r.sys_end > o && r.sys_end < to) to = r.sys_end;
++            if (to - o < 16) break;  // these few are read alone
++            v.push_back(to - o);
++            o = to;
++            if (!read_cuts || end - o < 16) break;
 +        }
++        return v;
++    };
++    auto read_together = [&](std::vector<NcxSeat*> R, bool others, size_t writers) -> bool {  // false: nothing done, one prompt at a time is the better way
++        if (!read_many || (R.size() < 2 && !read_cuts)) return false;
++        struct P { NcxSeat* s; int n, r0, y; std::vector<int> seg; };
++        std::vector<P> v;
++        const int cap = others ? piece : read_super;
++        for (NcxSeat* s : R) {
++            P x{s, 0, 0, -1, pieces(*s->req, cap)};
++            for (int k : x.seg) x.n += k;
++            if (x.n) v.push_back(std::move(x));
++        }
++        auto single = [&]() { return v.empty() || (v.size() == 1 && v[0].seg.size() < 2); };
++        auto total = [&]() { int t = 0; for (const P& x : v) t += x.n; return t; };
++        auto fit = [&](int most) {
++            while (!v.empty() && total() > most) {
++                if (v.size() > 1) v.pop_back();
++                else if (v[0].seg.size() > 1) { v[0].n -= v[0].seg.back(); v[0].seg.pop_back(); }
++                else break;
++            }
++        };
++        if (single()) return false;
 +        std::sort(v.begin(), v.end(), [](const P& a, const P& b) { return a.n < b.n; });
 +        std::vector<int> rows;
 +        for (const P& x : v) rows.push_back(x.n);
-+        if (v.size() < 2) return false;
 +        v.resize(together(rows, writers));
-+        auto total = [&]() { int t = 0; for (const P& x : v) t += x.n; return t; };
-+        while (v.size() > 1 && total() > cap) v.pop_back();
-+        if (v.size() < 2) return false;
++        fit(cap);
++        if (single()) return false;
 +        const double t0 = now_s();
 +        for (size_t i = 0; i < v.size();) {
 +            seats.bind(*v[i].s);
@@ -9923,33 +10807,49 @@ new file mode 100644
 +            no_room(*v[i].s);
 +            v.erase(v.begin() + (long)i);
 +        }
-+        if (v.size() < 2) return false;
++        if (single()) return false;
 +        e.pp_begin(total(), tmax, true);
-+        while (v.size() > 1 && total() > (e.pp_on ? e.Tcap : e.Tmax)) v.pop_back();
-+        if (v.size() < 2) return false;
++        fit(e.pp_on ? e.Tcap : e.Tmax);
++        if (single()) return false;
 +        std::vector<int> ids;
++        size_t cuts = 0;
 +        e.slices.clear();
 +        for (P& x : v) {
 +            const NcxReq& r = *x.s->req;
 +            seats.bind(*x.s);
 +            x.r0 = (int)ids.size();
-+            e.slices.push_back({x.r0, x.n, e.pos, &x.s->p});
++            int at = 0;
++            for (size_t j = 0; j < x.seg.size(); ++j) {
++                uint8_t* snap = nullptr;
++                if (j + 1 < x.seg.size()) {
++                    if (cuts == snaps.size()) { uint8_t* p = nullptr; CK(cudaMallocHost((void**)&p, n_gdp * Engine::gdp_state_bytes())); snaps.push_back(p); }
++                    snap = snaps[cuts++];
++                }
++                e.slices.push_back({x.r0 + at, x.seg[j], e.pos + at, &x.s->p, snap});
++                at += x.seg[j];
++            }
 +            ids.insert(ids.end(), r.ids.begin() + r.o, r.ids.begin() + r.o + x.n);
 +        }
 +        const int M = (int)ids.size();
 +        e.forward(ids.data(), M);
++        const std::vector<Engine::Slice> done(e.slices);
 +        e.slices.clear();
 +        bool ready = false;
++        size_t k = 0;
 +        for (P& x : v) {
 +            seats.bind(*x.s);
-+            e.pos += x.n;
-+            x.y = took(*x.s, x.r0, x.n);
++            for (int n : x.seg) {
++                e.pos += n;
++                x.y = took(*x.s, done[k].r0, n);
++                if (done[k].snap) keep_state(*x.s, done[k].snap);
++                ++k;
++            }
 +            ready = ready || x.y >= 0;
 +        }
 +        if (ready && e.pp_on) e.pp_end();
 +        CK(cudaStreamSynchronize(e.st));
 +        const double dt = now_s() - t0;
-+        std::fprintf(stderr, "[seats] read %d rows of %zu chats in one pass in %.3f s\n", M, v.size(), dt);
++        std::fprintf(stderr, "[seats] read %d rows of %zu chats (%zu pieces) in one pass in %.3f s\n", M, v.size(), done.size(), dt);
 +        for (P& x : v) {
 +            seats.bind(*x.s);
 +            x.s->req->read_s += dt;
@@ -10324,6 +11224,58 @@ new file mode 100644
 +        waiting.push_back(std::move(rq));
 +    };
 +
++    if (const char* f = std::getenv("NCX_LEND"); f && *f && e.pool_elastic) {
++        ncx_lend.file = f;
++        if (eyes) ncx_lend.eyes = [&]() { return (long long)eyes->held(); };
++        ncx_lend.tell(0);
++        std::fprintf(stderr, "[lend] card memory can be lent through %s\n", f);
++    }
++    double lend_at = 0;
++    const char* w12_file = std::getenv("NCX_W12_FILE");  // tests: "copy first second" (us), read again twice a second; the split changes, the results do not
++    double w12_at = 0;
++    auto lend = [&]() {  // between two steps
++        if (w12_file && now_s() - w12_at > 0.5) {
++            w12_at = now_s();
++            if (FILE* f = std::fopen(w12_file, "r")) {
++                double v[3];
++                if (std::fscanf(f, "%lf %lf %lf", v, v + 1, v + 2) == 3 && v[0] > 0 && v[1] > 0 && v[2] >= 0) std::copy(v, v + 3, e.w12_us);
++                std::fclose(f);
++            }
++        }
++        if (ncx_lend.file.empty() || now_s() - lend_at < 0.04) return;
++        lend_at = now_s();
++        size_t want = 0;
++        struct stat st {};
++        if (::stat(ncx_lend.file.c_str(), &st) == 0 && std::difftime(std::time(nullptr), st.st_mtime) < 6) {
++            if (FILE* f = std::fopen(ncx_lend.file.c_str(), "r")) { unsigned v = 0, k = 1536; if (std::fscanf(f, "%u %u", &v, &k) >= 1) { want = (size_t)std::min(v, 8192u) << 20; ncx_lend.keep = (size_t)std::max(k, 1024u) << 20; } std::fclose(f); }
++        }
++        if (lend_at < ncx_lend.not_before) want = 0;
++        const int h0 = e.tier.nhot_active;
++        if (!want) {
++            if (!ncx_lend.bytes) return;
++            ncx_lend.bytes = 0;
++            ncx_lend.tell(0);
++            if (e.pp_on) e.pp_end();
++            e.restore_hot_pool_after_kv();
++            std::fprintf(stderr, "[lend] over: %d -> %d hot expert slots in %.0f ms\n", h0, e.tier.nhot_active, 1e3 * (now_s() - lend_at));
++            return;
++        }
++        if (ncx_lend.bytes) return;
++        if (e.pp_on) e.pp_end();
++        size_t fb = 0, tb = 0;
++        ncx_mem_info(&fb, &tb);
++        const size_t room = want + ((size_t)192 << 20), more = fb < room ? room - fb : 0;
++        if (more && e.pool_arena.mapped_bytes() < more + ncx_lend.keep) { ncx_lend.not_before = lend_at + 2; std::fprintf(stderr, "[lend] no: the conversations need the memory\n"); return; }
++        if (more) e.shrink_hot_pool_for_kv(more);
++        CK(cudaMemGetInfo(&fb, &tb));
++        if (fb < want) { ncx_lend.not_before = lend_at + 2; e.restore_hot_pool_after_kv(); std::fprintf(stderr, "[lend] no: only %.0f MiB came free\n", fb / 1048576.0); return; }
++        ncx_lend.used0 = tb - fb;
++        ncx_lend.own0 = ncx_lend.own();
++        ncx_lend.bytes = want;
++        ncx_lend.tell(want >> 20);
++        std::fprintf(stderr, "[lend] %zu MiB: %d -> %d hot expert slots in %.0f ms\n", want >> 20, h0, e.tier.nhot_active, 1e3 * (now_s() - lend_at));
++    };
++
 +    double owed = 0;  // seconds the writers are still due before the next piece of a prompt
 +    for (;;) {
 +        std::deque<std::string> in;
@@ -10331,7 +11283,7 @@ new file mode 100644
 +        for (auto& s : seats.v) busy = busy || s->req;
 +        {
 +            std::unique_lock<std::mutex> lk(q.mu);
-+            if (!busy && q.cmds.empty() && !q.eof) q.cv.wait_for(lk, std::chrono::milliseconds(500));
++            if (!busy && q.cmds.empty() && !q.eof) q.cv.wait_for(lk, std::chrono::milliseconds(ncx_lend.file.empty() ? 500 : 100));
 +            in.swap(q.cmds);
 +            eof = q.eof;
 +        }
@@ -10365,6 +11317,22 @@ new file mode 100644
 +            } else if (ln.rfind("GEN ", 0) == 0) parse(ln);
 +        }
 +        if (quit || (eof && in.empty() && !busy)) break;
++        lend();
++        if (disk.on) {
++            disk.poll();
++            const double t = now_s();
++            for (size_t i = 0; i < parked.size(); ++i) {
++                NcxParkedConv& p = *parked[i];
++                if (t - p.at < disk_idle_s || p.toks.size() < disk_min) continue;
++                if (seated(p)) { p.at = t; continue; }
++                if (!disk.pending.empty() || !disk.fits(p.total_bytes(), conv_most)) break;  // one at a time; it stays in RAM when the SSD cannot take it
++                parked_b -= p.total_bytes();
++                std::unique_ptr<NcxParkedConv> x = std::move(parked[i]);
++                parked.erase(parked.begin() + (long)i);
++                to_disk(std::move(x));
++                break;
++            }
++        }
 +        for (auto it = waiting.begin(); it != waiting.end();) {
 +            if ((*it)->stop) { std::printf("DONE %d 0 %d 0.00 0.00 stopped 0 0 0 0 0\n", (*it)->rid, (int)(*it)->ids.size()); std::fflush(stdout); it = waiting.erase(it); } else ++it;
 +        }
@@ -10400,10 +11368,14 @@ new file mode 100644
 +        for (auto& s : seats.v) if (s->req && !s->req->writing && t - s->req->last_line > 4) say_pp(*s->req);
 +        for (auto& w : waiting) if (t - w->last_line > 4) say_pp(*w);
 +    }
++    for (auto& p : parked) to_disk(std::move(p));
++    parked.clear();
++    disk.stop();
 +    rd.detach();
 +    return 0;
 +}
 diff --git a/engine/src/nemochonk/ncx/ncx_pack.cpp b/engine/src/nemochonk/ncx/ncx_pack.cpp
+index 7dddba458af96a6195479a851be0c25c564caafc..8575523a99adc4cb5f943460bb597f07eb711166 100644
 --- a/engine/src/nemochonk/ncx/ncx_pack.cpp
 +++ b/engine/src/nemochonk/ncx/ncx_pack.cpp
 @@ -216,13 +216,15 @@ static uint16_t rd16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); retu
@@ -10752,6 +11724,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_pack.cpp b/engine/src/nemochonk/ncx/nc
      return true;
  }
 diff --git a/engine/src/nemochonk/ncx/ncx_pack.hpp b/engine/src/nemochonk/ncx/ncx_pack.hpp
+index f4688536afede5ef65afcbe3746a8fa477c037c1..f74843e3682c603bcd69c5359f419ebc8e6ca4e7 100644
 --- a/engine/src/nemochonk/ncx/ncx_pack.hpp
 +++ b/engine/src/nemochonk/ncx/ncx_pack.hpp
 @@ -137,11 +137,20 @@ struct Pack {
@@ -10785,6 +11758,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_pack.hpp b/engine/src/nemochonk/ncx/nc
  
  }  // namespace ncx
 diff --git a/engine/src/nemochonk/ncx/ncx_peer.cu b/engine/src/nemochonk/ncx/ncx_peer.cu
+index 28c5153c8956ff248729e1ed147ebc5ef9ab91df..edb7e2f3c504185955256d67f0cea677ab949e4a 100644
 --- a/engine/src/nemochonk/ncx/ncx_peer.cu
 +++ b/engine/src/nemochonk/ncx/ncx_peer.cu
 @@ -112,27 +112,38 @@ __global__ void k_pm_recv(Mailbox* mb, const uint32_t* c1, int32_t* ids, uint16_
@@ -11192,6 +12166,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_peer.cu b/engine/src/nemochonk/ncx/ncx
 +
  }  // namespace ncx
 diff --git a/engine/src/nemochonk/ncx/ncx_peer.hpp b/engine/src/nemochonk/ncx/ncx_peer.hpp
+index da8fbee47195dd2d6f891bed4607641913c58dd7..a118507cf8748d67c068dcf5bccca696f27d5fd6 100644
 --- a/engine/src/nemochonk/ncx/ncx_peer.hpp
 +++ b/engine/src/nemochonk/ncx/ncx_peer.hpp
 @@ -19,6 +19,7 @@
@@ -11217,7 +12192,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_peer.hpp b/engine/src/nemochonk/ncx/nc
                  cudaStream_t st0);
  
 +    // ---- prompt pieces (T up to kSuperRows): the peer adds up its own weighted rows and returns one row per token, so the slow link carries a tenth ----
-+    static constexpr int kSuperRows = 8192, kChunkRows = 4096;
++    static constexpr int kSuperRows = 24576, kChunkRows = 4096;
 +    void super_dispatch(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, const float* d_wts0, float clamp, float* d_land0, cudaStream_t st0);
 +    void super_finish(int T, const float* d_land0, float* d_zacc0, cudaStream_t st0);
 +
@@ -11283,6 +12258,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_peer.hpp b/engine/src/nemochonk/ncx/nc
      size_t sz_ids_ = 0, sz_lat_ = 0, sz_y_ = 0;
  };
 diff --git a/engine/src/nemochonk/ncx/ncx_peer_engine.inc b/engine/src/nemochonk/ncx/ncx_peer_engine.inc
+index f55d94008750e359d20165d66eeb0e7057fbd408..a8ae018a0895c4fa60df2d445935edbac7853ee0 100644
 --- a/engine/src/nemochonk/ncx/ncx_peer_engine.inc
 +++ b/engine/src/nemochonk/ncx/ncx_peer_engine.inc
 @@ -38,6 +38,72 @@ void Engine::setup_experts_peer() {
@@ -11359,6 +12335,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_peer_engine.inc b/engine/src/nemochonk
      cudaMemGetInfo(&fb, &tb);
      const size_t used_now = tb - fb;
 diff --git a/engine/src/nemochonk/ncx/ncx_prefill_clamp.hpp b/engine/src/nemochonk/ncx/ncx_prefill_clamp.hpp
+index 166059950c438107322d63c46ca4ada90b35d939..d5d3a3a2e99130ab9307ff75619df2618396f7e5 100644
 --- a/engine/src/nemochonk/ncx/ncx_prefill_clamp.hpp
 +++ b/engine/src/nemochonk/ncx/ncx_prefill_clamp.hpp
 @@ -22,7 +22,8 @@ inline int next_serve_prefill_chunk(int o, int n, int pre_tail, int ppc, int bas
@@ -11372,17 +12349,34 @@ diff --git a/engine/src/nemochonk/ncx/ncx_prefill_clamp.hpp b/engine/src/nemocho
      if (pp_on && eff_ppc > base_tmax && T <= 8 && o + T < n && o + T != pre_tail && hard_cap >= 9) {
          T = std::min(rem, 9);
 diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/ncx_serve.inc
+index 8531562eb4d363a996fa314ef6e770ce332d9194..5dc0563bd51e6a44a6264a61efd214a990da64ad 100644
 --- a/engine/src/nemochonk/ncx/ncx_serve.inc
 +++ b/engine/src/nemochonk/ncx/ncx_serve.inc
-@@ -73,6 +73,7 @@ struct NcxCkpt {
+@@ -72,11 +72,13 @@ struct NcxCkpt {
+ 
  static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
  
- static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
+-static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
+-    c.blob.resize(ncx_ckpt_layer_bytes() * 32);
++static void ncx_ckpt_save(Engine& e, NcxCkpt& c, const uint8_t* snap = nullptr) {  // snap: the recurrent states were saved on the way (Engine::Slice)
 +    e.commit_fence();
-     c.blob.resize(ncx_ckpt_layer_bytes() * 32);
++    if (!snap) c.blob.resize(ncx_ckpt_layer_bytes() * 32);
      size_t off = 0;
      for (auto& l : e.L) {
-@@ -95,6 +96,7 @@ static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
+         if (l.mixer != 1) continue;
++        if (snap) { off += ncx_ckpt_layer_bytes(); continue; }
+         if (off + ncx_ckpt_layer_bytes() > c.blob.size()) c.blob.resize(off + ncx_ckpt_layer_bytes());
+         uint8_t* b = c.blob.data() + off;
+         CK(cudaMemcpyAsync(b, l.gdp.q_conv, (size_t)DQ * 6, cudaMemcpyDeviceToHost, e.st));
+@@ -85,6 +87,7 @@ static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
+         CK(cudaMemcpyAsync(b + (size_t)(DQ + DK + DV) * 6, l.gdp.ssm, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyDeviceToHost, e.st));
+         off += ncx_ckpt_layer_bytes();
+     }
++    if (snap) { CK(cudaStreamSynchronize(e.st)); c.blob.assign(snap, snap + off); }
+     c.blob.resize(off);
+     c.mtp_ok = e.mtp.loaded && e.mtp.mpos == e.pos - 1 && e.mtp.mpos >= 0;
+     if (c.mtp_ok) {
+@@ -95,6 +98,7 @@ static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
  }
  
  static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
@@ -11390,7 +12384,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/n
      size_t off = 0;
      for (auto& l : e.L) {
          if (l.mixer != 1) continue;
-@@ -129,12 +131,14 @@ struct NcxParkedConv {
+@@ -129,12 +133,15 @@ struct NcxParkedConv {
      std::vector<NcxCkpt> ckpts;
      std::vector<uint8_t> dsa_kv;  // per DSA layer: kc [saved_len, kv_rb], vc [saved_len, kv_rb], ikc [saved_len, IDX_HD * 2]
      std::vector<uint8_t> mtp_ring;  // Fast Partial-MTP bounded INT8 KV ring (kc_i8, vc_i8, ks_f32, vs_f32)
@@ -11400,13 +12394,14 @@ diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/n
      int prompt_len = 0;  // token length of the turn's prompt so thinking-turn follow-ups supersede prior snapshots (#10551)
      int mtp_mpos = 0, mtp_mpos_lo = 0, mtp_ring_max = 0, mtp_w = 0;
      uint64_t used = 0;
++    double at = 0;  // when it was last used
      size_t total_bytes() const {
 -        size_t bytes = dsa_kv.size() + mtp_ring.size() + toks.size() * sizeof(int);
 +        size_t bytes = dsa_kv.size() + mtp_ring.size() + df2.size() + toks.size() * sizeof(int);
          for (const auto& c : ckpts) bytes += c.blob.size() + c.hprev.size() * 2 + c.toks.size() * sizeof(int);
          return bytes;
      }
-@@ -154,7 +158,7 @@ static size_t ncx_park_need_bytes(const Engine& e, int len, const std::vector<in
+@@ -154,7 +161,7 @@ static size_t ncx_park_need_bytes(const Engine& e, int len, const std::vector<in
                                    const std::vector<NcxCkpt>& cks) {
      size_t n_dsa = 0;
      for (const auto& l : e.L) if (l.mixer == 2) ++n_dsa;
@@ -11415,7 +12410,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/n
      bool has_end = false;
      bool need_mtp = false;
      for (const auto& c : cks) {
-@@ -235,6 +239,11 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
+@@ -235,6 +242,11 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
          p.mtp_w = 0;
      }
      CK(cudaStreamSynchronize(e.st));
@@ -11427,7 +12422,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/n
  }
  
  static size_t ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& ck) {
-@@ -275,6 +284,13 @@ static size_t ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt&
+@@ -275,6 +287,13 @@ static size_t ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt&
          e.mtp.ring_max_written = p.mtp_ring_max;
          h2d_bytes += p.mtp_ring.size();
      }
@@ -11441,7 +12436,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/n
      ncx_ckpt_restore(e, ck);
      h2d_bytes += ck.blob.size() + (ck.mtp_ok ? ck.hprev.size() * 2 : 0);
      return h2d_bytes;
-@@ -576,6 +592,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+@@ -576,6 +595,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
          float temp = 0.f, top_p = 1.f, min_p = 0.005f;
          int top_k = 0;
          int hold_n = -1, hold_id = -1;
@@ -11449,7 +12444,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/n
          uint64_t seed = 0;
          bool has_seed = false;
          bool prefill_only = false;
-@@ -619,8 +636,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+@@ -619,8 +639,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
              else if (k == "image") image_paths.push_back(ncx_pct_decode(v));
              else if (k == "predict") predcsv = v;  // nc-fastmtp: predicted output (token ids): a draft source of the verify loop
              else if (k == "hold") parse_hold(v, hold_n, hold_id);
@@ -11461,7 +12456,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/n
          std::vector<int> ids;
          {
              const char* p = csv.c_str();
-@@ -771,6 +791,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+@@ -771,6 +794,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
              if (!best->mtp_ok) mtp_live = false;
              have_prev = true;
              ncx_ckpt_restore(e, *best);
@@ -11469,7 +12464,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/n
              reused = (int)best->toks.size();
              const_cast<NcxCkpt*>(best)->used = ++clock;
              live.resize((size_t)reused);  // KV beyond the resume point is about to be overwritten
-@@ -781,6 +802,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+@@ -781,6 +805,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
              park_live();
              e.reset();
              e.mtp.reset_ring(0);
@@ -11477,7 +12472,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/n
              live.clear();
              live_imgs = new_live_imgs;
              live_prompt_len = 0;
-@@ -790,7 +812,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+@@ -790,7 +815,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
          if (mtp_live) e.mtp_begin_request(ids.data(), (int)ids.size());
          // ---- prefill ----
          const int n = (int)ids.size();
@@ -11486,7 +12481,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/n
          int o = reused;
          bool stopped = false;
          double last_pp = t0;
-@@ -810,6 +832,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+@@ -810,6 +835,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
              const int T = ncx::next_serve_prefill_chunk(o, n, pre_tail, ppc, tmax, e.pp_on, e.Tcap, e.Tmax);
              e.forward(ids.data() + o, T);
              if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
@@ -11494,7 +12489,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/n
              o += T;
              if (o == n) e.logits(T - 1, 1);
              if (o < n && (o % 4096 == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
-@@ -826,6 +849,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+@@ -826,6 +852,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
              if (e.pp_on) e.pp_end();
              live.resize((size_t)o);
              prune();
@@ -11502,7 +12497,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/n
              std::printf("DONE 0 %d %.2f 0.00 stopped 0 0 %d 0 0\n", n, pp_ms, reused);
              std::fflush(stdout);
              continue;
-@@ -870,7 +894,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+@@ -870,7 +897,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
              }
              const size_t local_exp = e.pack.experts.size() > (size_t)e.peer_expert_count ? (e.pack.experts.size() - (size_t)e.peer_expert_count) : 1;
              const bool peer_shrunk = e.peer_pool && (size_t)e.tier.nhot_active * 4 < local_exp;
@@ -11517,7 +12512,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/n
              S.cfg.rho0 = e.acfg.spec_rho0;
              S.cfg.max_t = e.acfg.spec_max_t;
              std::vector<int> pred;
-@@ -888,6 +918,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+@@ -888,6 +921,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
              }
              S.set_prediction(pred);
              S.begin(ids, next);
@@ -11525,7 +12520,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/n
              if (mtp_live) e.mtp_note_tokens(&next, 1);
              const bool cpu_prev = e.cpu_experts_on;
              e.cpu_experts_on = e.spec_allow_cpu_experts();
-@@ -955,6 +986,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+@@ -955,6 +989,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
              next = pick();
          }
          const double tg_ms = (now_s() - tg0) * 1000.0;
@@ -11539,6 +12534,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/n
          // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's
          // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)
 diff --git a/engine/src/nemochonk/ncx/ncx_spec2.inc b/engine/src/nemochonk/ncx/ncx_spec2.inc
+index a07f3a5258c4fe0a9ad75bb8af4b638432695cf7..a8cbd65ab8e7a7568285afd812d5677635589bbe 100644
 --- a/engine/src/nemochonk/ncx/ncx_spec2.inc
 +++ b/engine/src/nemochonk/ncx/ncx_spec2.inc
 @@ -540,7 +540,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
@@ -11600,6 +12596,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_spec2.inc b/engine/src/nemochonk/ncx/n
      for (int j = 0; j < n_acc && !stop; ++j) {
          if ((int)emitted.size() >= budget) { stop = true; break; }
 diff --git a/engine/src/nemochonk/ncx/ncx_vision.cu b/engine/src/nemochonk/ncx/ncx_vision.cu
+index b8f2d928cbb5086550d31426b1f3413f0739e202..f6de926803fae6c02407a2a20cfc4e9f146917eb 100644
 --- a/engine/src/nemochonk/ncx/ncx_vision.cu
 +++ b/engine/src/nemochonk/ncx/ncx_vision.cu
 @@ -566,3 +566,5 @@ void ncx_vision_image_tokens(int grid_h, int grid_w, std::vector<int>& ids, std:
@@ -11609,6 +12606,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_vision.cu b/engine/src/nemochonk/ncx/n
 +
 +#include "ncx_eyes.inc"  // pictures beside several conversations (serve --parallel N --eyes FILE)
 diff --git a/engine/src/nemochonk/ncx/ncx_vision_img.cpp b/engine/src/nemochonk/ncx/ncx_vision_img.cpp
+index 25084f4a9cf457d57be7fea8b3a5fccb5c33e011..90432fb3143d8bcbdbf50c3e191aa59ddc5d996b 100644
 --- a/engine/src/nemochonk/ncx/ncx_vision_img.cpp
 +++ b/engine/src/nemochonk/ncx/ncx_vision_img.cpp
 @@ -119,3 +119,20 @@ bool ncx_load_image_rgb(const std::string& path, int th, int tw, std::vector<flo
@@ -11634,6 +12632,7 @@ diff --git a/engine/src/nemochonk/ncx/ncx_vision_img.cpp b/engine/src/nemochonk/
 +}
 diff --git a/terminal/serve/batches.py b/terminal/serve/batches.py
 new file mode 100755
+index 0000000000000000000000000000000000000000..16a33b55e5567fd57a53654338099c9f30982413
 --- /dev/null
 +++ b/terminal/serve/batches.py
 @@ -0,0 +1,439 @@
@@ -12077,6 +13076,7 @@ new file mode 100755
 +            self.wake.wait(self.poll_s * 4)
 +            self.wake.clear()
 diff --git a/terminal/serve/frontend.py b/terminal/serve/frontend.py
+index 58711a76e19143815410176ed4dfdc12a123d955..6223c1931933ae7826ff215dd5c4ca0a3f5a805f 100644
 --- a/terminal/serve/frontend.py
 +++ b/terminal/serve/frontend.py
 @@ -138,15 +138,17 @@ class ChatTemplate:
@@ -12099,6 +13099,7 @@ diff --git a/terminal/serve/frontend.py b/terminal/serve/frontend.py
          template = self.template
          if self._is_muse and tools:
 diff --git a/terminal/serve/nemochonk_dialect.py b/terminal/serve/nemochonk_dialect.py
+index 71a8ba9df6a0d7e629dda286ed4d7750c6000d58..f2a189f199cd5873dc297d86920a1802ef30f648 100644
 --- a/terminal/serve/nemochonk_dialect.py
 +++ b/terminal/serve/nemochonk_dialect.py
 @@ -762,6 +762,74 @@ def prepare_messages(messages):
@@ -12177,6 +13178,7 @@ diff --git a/terminal/serve/nemochonk_dialect.py b/terminal/serve/nemochonk_dial
      """The text between `[MODEL_SETTINGS]` and `[/MODEL_SETTINGS]` when a response schema is given: top-level keys sorted (`json_schema` before `reasoning_effort`), the schema as the client
      wrote it (its property order is the order the model writes them in), `json.dumps` defaults, no ASCII escaping.  None when there is no schema (the template writes its own block)."""
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 4e2238f060252bf9351a2ef603463232ef266cdf..9d0103d2747f0807f6fa42eb8a951e3c46abc215 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
 @@ -372,6 +372,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
@@ -12309,6 +13311,7 @@ diff --git a/terminal/serve/server.py b/terminal/serve/server.py
      return httpd
  
 diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_parts/http_api.py
+index 7369929a8c1d29dc90d49ad5ba0a1f39185ab68f..473596d6ef90d3fb47df2f373aa036ba57ff2f2f 100644
 --- a/terminal/serve/server_parts/http_api.py
 +++ b/terminal/serve/server_parts/http_api.py
 @@ -961,6 +961,12 @@ def with_history_tools(tools, req) -> list:
@@ -12326,6 +13329,7 @@ diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_par
                  have.add(name)
 diff --git a/terminal/serve/test_batches.py b/terminal/serve/test_batches.py
 new file mode 100644
+index 0000000000000000000000000000000000000000..2462ef42707d7194fa74875d4d01e02ee5824c4a
 --- /dev/null
 +++ b/terminal/serve/test_batches.py
 @@ -0,0 +1,70 @@
@@ -12401,6 +13405,7 @@ new file mode 100644
 +B._tidy(); print('after 7 days', len(list(pathlib.Path(D, 'b').iterdir())), 'files are left'); print('ALL OK')
 diff --git a/terminal/serve/test_nemochonk_loaded_tools.py b/terminal/serve/test_nemochonk_loaded_tools.py
 new file mode 100755
+index 0000000000000000000000000000000000000000..cfcb507605338b79ef4ab4723f7edd773516b8d4
 --- /dev/null
 +++ b/terminal/serve/test_nemochonk_loaded_tools.py
 @@ -0,0 +1,73 @@
@@ -12479,6 +13484,7 @@ new file mode 100755
 +    unittest.main()
 diff --git a/terminal/serve/time_slots.py b/terminal/serve/time_slots.py
 new file mode 100644
+index 0000000000000000000000000000000000000000..129dd9200057ae3cfe7198c9a6253b1f157a5cbf
 --- /dev/null
 +++ b/terminal/serve/time_slots.py
 @@ -0,0 +1,190 @@

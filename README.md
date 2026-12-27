@@ -6,46 +6,94 @@ This is a patch for the [Strata](https://github.com/Niko1221/Strata) engine, wit
 
 ## Speed
 
-Measured on our computer on 26 December 2026, unless a table says otherwise. For writing, we count the speed of each chat, not the total of all chats.
+Measured on our computer on 27 December 2026 with this version. **Reading** (prefill) is how fast the model takes in your prompt. **Writing** (decode) is how fast it answers, counted from the first word to the last. Writing is always the speed of **each chat**, never the total of all chats.
 
-| Writing | Each chat, tokens per second | Rating |
-|---|---:|---|
-| 1 chat | **85-109** | Fast |
-| 2 chats at once | **68-79** | Good |
-| 4 chats at once | **37.9** on average | Usable |
+### Short chats
 
-| Arriving at the same moment | Before this version | Now |
+Prompts of about 35 tokens:
+
+| Chats at once | Writing, each chat (tokens per second) | First word after | Rating |
+|---:|---:|---:|---|
+| 1 | **97.2** | 0.6 s | Fast |
+| 2 | **70.9** | 0.7 s | Good |
+| 3 | **52.9** | 0.9 s | Good |
+| 4 | **41.8** | 1.1 s | Good |
+
+A prompt this short is read almost at once, so the time to the first word says more than a reading speed.
+
+### Long chats: one chat
+
+| Prompt (tokens) | Reading (tokens per second) | Writing (tokens per second) | First word after |
+|---:|---:|---:|---:|
+| 922 | 615 | **99.2** | 1.5 s |
+| 3,419 | 1,567 | **90.9** | 2.2 s |
+| 7,213 | 2,059 | **90.0** | 3.5 s |
+| 28,901 | 2,184 | **83.6** | 13.2 s |
+| 59,979 | 2,199 | **74.7** | 27.3 s |
+| 117,979 | 2,068 | **70.6** | 57.1 s |
+
+At 118,000 tokens it still writes at 73% of its short-chat speed.
+
+### Long chats: several at once
+
+Writing, while all of these chats write at the same time:
+
+| Chats at once | Tokens in each chat | Writing, each chat (tokens per second) | Rating |
+|---:|---:|---:|---|
+| 2 | 7,135 | **66.7** | Good |
+| 3 | 7,607 | **50.5** | Good |
+| 4 | 6,889 | **41.7** | Good |
+| 2 | 27,904 | **57.0** | Good |
+| 3 | 26,921 | **46.9** | Good |
+| 4 | 28,540 | **37.3** | Usable |
+
+Reading, when all prompts arrive at the same moment:
+
+| Prompts at once | Tokens in each | Reading, all together (tokens per second) | Last chat gets its first word after |
+|---:|---:|---:|---:|
+| 2 | 7,546 | 2,152 | 7.0 s |
+| 3 | 7,613 | 1,755 | 13.0 s |
+| 4 | 7,399 | 1,631 | 18.2 s |
+| 2 | 29,132 | 2,080 | 28.0 s |
+| 4 | 28,015 | 1,932 | 58.0 s |
+
+### Going on with an old chat
+
+With [saved chats](#save-idle-chats-to-the-disk) switched on, a chat that has left RAM is loaded from the SSD instead of being read again. This also works after a restart:
+
+| Chat (tokens) | Reading it the first time | Next question, from the SSD |
+|---:|---:|---:|
+| 3,911 | 2.0 s | **0.4 s** |
+| 2,350, with a picture | 3.2 s | **0.5 s** |
+| 26,381 | 11.9 s | **0.9 s** |
+
+The answers were the same as from the chat that had stayed loaded.
+
+### Prompts and pictures that arrive together
+
+Measured on 26 December with the version before this one:
+
+| Arriving at the same moment | Older version | 26 December |
 |---|---:|---:|
 | 4 prompts of about 270 tokens | 2.9 s | **1.9 s** |
 | 2 prompts of about 1,200 tokens | 3.4 s | **2.0 s** |
 | 4 prompts of about 1,200 tokens | 6.9 s | **2.5 s** |
 | 4 prompts of about 2,900 tokens | 8.3 s | **5.3 s** |
-| 2 prompts of about 7,600 tokens | 6.3 s | 6.5 s |
 | 1 picture, 1920 x 1080 | 8.3 s | **4.7 s** |
 | 4 pictures, 1288 x 812 | 29.5 s | **8.9 s** |
 
-The times are seconds until the last chat gets its first word. With several short prompts, the first chat now starts later than before (1.9 instead of 0.7 seconds), because all of them start together.
-
-| Reading one prompt (25 December, earlier version) | Tokens per second | Rating |
-|---|---:|---|
-| about 400 tokens | 424 | Slow |
-| 1,500 tokens | 822 | Usable |
-| 3,800 tokens | 1,665 | Good |
-| 8,700 tokens | 1,710 | Good |
-| 16,800 tokens (8.3 seconds) | **2,025** | Fast |
-
-- **Starting a chat:** if the system prompt is already stored, a new chat starts in 0.3 seconds instead of 4.0.
-- **Pauses:** while another chat read a very long prompt, a writing chat paused for 3.4 seconds at most.
-- **Checks:** prompts sent one after the other gave the same text as the version before. The model found every code we hid in prompts and pictures.
+The times are seconds until the last chat gets its first word.
 
 <details>
 <summary>How we measured</summary>
 
-- 1 and 2 chats: short prompts, 220 tokens per answer, always taking the likeliest word. Two runs.
-- 4 chats: 12 everyday prompts, four at a time, 650 tokens per answer, temperature 0.7. This includes the time to read the prompt. One run.
-- Prompts and pictures at the same moment: one run for each version, with nothing else using the cards. "Before" is our own version from the morning of 26 December, which was not published.
-- Reading one prompt: the length of the prompt divided by the time to the first word. One run.
-- All on the live server, with the settings in [settings.sh](settings.sh).
+- Everything ran on our live server, which uses the same engine source as this version and the settings in [settings.sh](settings.sh), with saved chats switched on. If somebody else used the server during a row, that row was measured again.
+- We always took the likeliest word (temperature 0). Long prompts are pieces of C++ source code with a question; short ones are four everyday questions. No prompt was in the cache before it was read.
+- One chat: answers of 200 tokens. The short chat is the average of 3 runs, prompts up to 7,213 tokens of 2 runs, and longer ones are a single run.
+- Several chats writing: answers of 400 tokens. Only the time when **all** chats were writing counts. Short chats are the average of 3 runs, long ones a single run. For long chats, the prompts were loaded first and then each chat got a second question.
+- Reading speed is the number of prompt tokens divided by the time until the last chat got its first word. With several prompts, the chats that are ready first already write during that time.
+- Speeds from single runs can easily differ by a few percent, and with several chats by more, because it depends on which experts the chats need.
+- Do not compare the writing speeds with versions of this page before 27 December: the 4-chat number there included the time to read the prompt.
 </details>
 
 **What limits the speed:** the model has thousands of parts called experts, and each word uses only a few of them. Most experts do not fit on two 12 GB cards. They are copied from RAM or worked out by the processor, so copying and RAM speed set the limit.
@@ -63,7 +111,9 @@ These are our own labels, in tokens per second:
 
 | Cards | Processor and RAM | Writing, 1 chat | Writing, each of 4 chats | Reading a long prompt |
 |---|---|---|---|---|
-| 2 × RTX 3060 12 GB (PCIe 4.0 x16 and PCIe 3.0 x4) | Intel Core i7-12700, 64 GB DDR4-3200 | 85-109, Fast | 37.9, Usable | 2,025, Fast (25 December) |
+| 2 × RTX 3060 12 GB (PCIe 4.0 x16 and PCIe 3.0 x4), memory overclocked | Intel Core i7-12700, 64 GB DDR4-3200 | 97, Fast | 36.6, Usable | 2,184, Fast |
+
+The 4-chat number here also includes the wait for the first word, as `report.py` counts it. That is why it is lower than in the tables above.
 
 Our computer runs Linux with NVIDIA driver 595.112 and CUDA 13.1. To add yours, see [Report your hardware](#report-your-hardware).
 
@@ -109,6 +159,19 @@ The server has no password and only answers your own computer. Think before you 
 
 All settings are in [settings.sh](settings.sh). You can change one for a single start, for example `CHATS=2 ./run.sh`.
 
+## Save idle chats to the disk
+
+```bash
+SAVE_CHATS_GB=8 ./run.sh
+```
+
+A chat that nobody has used for 2 minutes is then written to the disk as an exact copy and leaves RAM. When it goes on, it is loaded instead of being read again, also after a restart. RAM for idle chats is capped at 1 GiB instead of 4.
+
+- **The files are not encrypted.** Only your own user can open them. They hold the words of your chats, so this is off unless you switch it on.
+- They are in `build/chats`, or in the folder in `SAVE_CHATS_DIR`. Use an internal SSD. To delete them, stop the server and remove the folder.
+- It never uses more than the size you give, and stops saving when less than 30 GB would stay free (`SAVE_KEEP_FREE_GB`).
+- Files that were not used for 7 days are deleted at the next start. Chats under 1,024 tokens are not saved.
+
 ## Many requests at once: the Batch API
 
 For work that can wait, send one file with up to 50,000 requests. It works like the OpenAI Batch API:
@@ -144,6 +207,9 @@ To add your computer to the table, open a [hardware report](../../issues/new?tem
 - **The second card follows your chats.** Experts that your chats use often move to the second card, and the least used ones go back to RAM.
 - **Both cards read prompts.** They work at the same time, and copies for the next part run while the current part is worked out.
 - **Prompts that arrive together are read together.** The engine waits about 0.02 seconds for more prompts, then reads up to four in one pass.
+- **Idle chats on the disk** (off by default). Exact copies, written in the background by the slow processor cores, with a checksum that finds damaged files. The idea is from Strata pull request 10580; the code is new, for several chats at once and for chats with pictures.
+- **Less RAM.** The word table (0.8 GiB) is read from the model file instead of being kept in RAM.
+- **Better use of the processor.** Each helper thread gets a fast core of its own, reads further ahead, and the experts' RAM uses 2 MB pages.
 - **Pictures.** Up to four pictures are worked out at once on the first card, with half-precision numbers.
 - **Stored system prompts.** The state after a system prompt stays in RAM, so the next chat with the same one does not read it again.
 - **Half of each expert on the first card.** Each expert is two matrices. On average only 12% of the second one was used in our count, so the first card keeps the first matrix and reads just the needed columns of the second from RAM. The 200 busiest experts stay whole.
@@ -166,7 +232,7 @@ Fixed on 26 December 2026:
 ## Limits
 
 - Four busy chats are each much slower than one chat alone. A fifth chat waits for a free place.
-- We tested prompts of up to about 66,000 tokens, not the full 262,144. Long chats take card memory away from the experts, so they are slower. If several very long chats do not fit on the card together, one waits.
+- We tested prompts of up to about 118,000 tokens, not the full 262,144. Long chats take card memory away from the experts, so they are slower. If several very long chats do not fit on the card together, one waits.
 - Pictures need at least two places for chats (`CHATS=2` or more). The faster picture maths is slightly less exact: in a full-screen screenshot, 9 of 1,705 parts changed noticeably. `NCX_EYES_F32=1` uses the exact, slower maths.
 - Prompts that are read together can get slightly different wording than when they are read alone, because the sums are rounded differently. `NCX_GATHER_MS=0` turns off the waiting, but prompts can still share a pass.
 - `NCX_HALF` works only with this kind of 4-bit file (MXFP4 experts) and two cards.
@@ -178,6 +244,7 @@ The patch also contains experiments that are off by default:
 - `FAVOUR=1` slightly prefers experts already on a card. It can change answers, and we have not measured it with this version.
 - `NCX_PREFETCH` copies experts early. It was slower for us in an older version.
 - `NCX_DFLASH2` guesses words ahead with a separate model file. None of its guesses were right in our test, so do not use it yet.
+- `NCX_READ_SUPER=24576` reads long prompts in bigger pieces. Reading was 2 to 10% faster for us, but writing looked 3 to 5% slower in one run.
 - `NCX_HEAT_OUT` and `NCX_HEAT_IN` count which experts are used and place them by that count.
 - `NEMO_TIME_SLOTS` is the older way, where chats take turns. It needs `CHATS=1`.
 
@@ -196,6 +263,7 @@ The patch also includes work from these Strata pull requests:
 | [11343](https://github.com/Niko1221/Strata/pull/11343) | sankerXD | guessing words ahead with two cards |
 | [11597](https://github.com/Niko1221/Strata/pull/11597) and [11598](https://github.com/Niko1221/Strata/pull/11598) | ShualYearot | faster prompt reading |
 | [11038](https://github.com/Niko1221/Strata/pull/11038), changed for 4-bit chats | brandostrong | faster attention while reading |
+| [10580](https://github.com/Niko1221/Strata/pull/10580) | brandostrong | the idea and file layout for chats on the disk |
 | [11523](https://github.com/Niko1221/Strata/pull/11523) | alcantaraw | favouring (off by default) |
 | [10662](https://github.com/Niko1221/Strata/pull/10662) | oberdfr | the DFlash-2 guesser (off by default) |
 

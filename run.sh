@@ -13,6 +13,8 @@ FAVOUR="${FAVOUR:-0}"; [ "$FAVOUR" != 1 ] || export NCX_CACHE_BIAS="${NCX_CACHE_
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
 unset GGML_CUDA_REGISTER_HOST
 EYES=$D/mmproj-Q8_0.gguf; [ "$PICTURES" = 1 ] && [ "$CHATS" -gt 1 ] && [ -f "$EYES" ] || EYES=
+if [ "$SAVE_CHATS_GB" != 0 ]; then export NCX_CONV_DIR="${SAVE_CHATS_DIR:-$ROOT/build/chats}" NCX_CONV_GB="$SAVE_CHATS_GB" NCX_CONV_KEEP_FREE_GB="$SAVE_KEEP_FREE_GB"; else unset NCX_CONV_DIR; fi
+export SAVE_CHATS_GB
 export STRATA_BATCH_DIR="${STRATA_BATCH_DIR:-$ROOT/build/batches}"   # files and answers of the Batch API
 export ROOT D F EYES CHATS CTX KV TMAX RAM_GIB PREFIX_MIB CHAT_MIB CHAT_SLOTS CHAT_MIN_TOKENS EFFORT FAVOUR
 python3 - <<'P'
@@ -24,8 +26,8 @@ args = ["--model", e["F"], "--ctx", e["CTX"], "--kv", e["KV"], "--peer-device", 
 json.dump({"arch": "nemochonk", "exe": e["ROOT"] + "/bin/strata-nemochonk", "cwd": e["ROOT"], "model_name": "nemochonk", "log": e["ROOT"] + "/build/engine.log",
            "tokenizer": e["D"] + "/tokenizer-serve", "reasoning_effort": e["EFFORT"], "undeclared_tool_calls": "call", "args": args}, open("build/run.json", "w"), indent=1)
 # what report.py may repeat: numbers only, no folders
-json.dump({"chats": int(e["CHATS"]), "context": int(e["CTX"]), "kv": e["KV"], "tmax": int(e["TMAX"]), "ram_gib": float(e["RAM_GIB"]), "favouring": int(e["FAVOUR"]), "pictures": int(bool(e["EYES"])),
-           **{k[4:].lower(): e[k] for k in ("NCX_HALF", "NCX_WHOLE", "NCX_W1_CPU", "NCX_W2_CPU", "NCX_FOLLOW", "NCX_HEAD2", "NCX_HEAD_RAM")}}, open("build/settings.json", "w"))
+json.dump({"chats": int(e["CHATS"]), "context": int(e["CTX"]), "kv": e["KV"], "tmax": int(e["TMAX"]), "ram_gib": float(e["RAM_GIB"]), "favouring": int(e["FAVOUR"]), "pictures": int(bool(e["EYES"])), "save_chats_gb": float(e["SAVE_CHATS_GB"]),
+           **{k[4:].lower(): e[k] for k in ("NCX_HALF", "NCX_WHOLE", "NCX_W1_CPU", "NCX_W2_CPU", "NCX_FOLLOW", "NCX_HEAD2", "NCX_HEAD_RAM", "NCX_CORES", "NCX_W1_AHEAD", "NCX_RAM_HUGE", "NCX_EMB_FILE")}}, open("build/settings.json", "w"))
 P
 cd build/strata/terminal
 exec "$ROOT/.venv/bin/python" serve/server.py --engine strata --config "$ROOT/build/run.json" --host "$HOST" --port "$PORT" --tokenizer "$D/tokenizer-serve" --no-api-key
