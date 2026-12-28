@@ -1,5 +1,7 @@
 # NemoChonk on two 12 GB graphics cards
 
+[![Sponsor](docs/assets/sponsor.svg)](https://github.com/sponsors/aryan0078?frequency=recurring) [![Buy me a coffee](docs/assets/coffee.svg)](https://github.com/sponsors/aryan0078?frequency=one-time)
+
 Run a 95-billion-parameter model (Mistral 5 Nano 95B-A7B, "NemoChonk", 4-bit) on two RTX 3060 cards and 64 GB of RAM, with four chats at the same time. It can read pictures.
 
 This is a patch for the [Strata](https://github.com/Niko1221/Strata) engine, with scripts to build it, run it and report your own speeds.
