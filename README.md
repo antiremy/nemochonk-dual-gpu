@@ -169,6 +169,8 @@ All the numbers on this page come from this computer.
 | Cards | 2 × NVIDIA RTX 3060 12 GB |
 | Card power limit | 170 W each, the standard limit |
 | Card power draw at rest | 18 to 20 W each, with the model loaded and nobody chatting |
+| Card power draw while working | First card: 131 W on average, 170 W at most. Second card: 98 W on average, 126 W at most |
+| Both cards together while working | 217 W on average, 268 W at most. This is the cards only, not the whole computer |
 | Card clocks | Overclocked: memory offset +1500, core offset +100 |
 | Software | Linux, NVIDIA driver 595.112, CUDA 13.1 |
 
@@ -185,6 +187,7 @@ How the cards are plugged in:
 - The second slot is as long as an x16 slot but has only 4 lanes. The card itself could use PCIe 4.0 x16.
 - There is no direct link between the cards. What they send each other goes through RAM.
 - The engine measured 24.7 GB/s from RAM to the first card.
+- The working power figures were read once a second with `nvidia-smi` on 28 December, during about 100 minutes of speed tests with one chat, four chats and long chats. A card's average counts only the seconds when it was more than 50% busy. The average for both counts the seconds when the first card was.
 
 ## What you need
 
