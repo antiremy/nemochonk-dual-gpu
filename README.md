@@ -6,7 +6,44 @@ This is a patch for the [Strata](https://github.com/Niko1221/Strata) engine, wit
 
 ## Speed
 
-Measured on our computer on 27 December 2026 with this version. **Reading** (prefill) is how fast the model takes in your prompt. **Writing** (decode) is how fast it answers, counted from the first word to the last. Writing is always the speed of **each chat**, never the total of all chats.
+### New on 28 December: faster long chats
+
+The same computer, the same prompts, the version of 27 December against this one:
+
+| | 27 December | This version | Change |
+|---|---:|---:|---:|
+| Writing after 156,255 tokens | 70.4 | **79.4** | **+13%** |
+| Reading 156,255 tokens | 1,837 | **2,021** | **+10%** |
+| Writing after 102,660 tokens | 76.5 | **78.5** | **+3%** |
+| Reading 102,660 tokens | 2,122 | **2,156** | +2% |
+| Writing, short chat | 91.0 | 90.4 | -1% |
+| Writing, each of 4 short chats | 35.8 | 35.3 | -1.5% |
+
+All numbers are tokens per second. Short chats did not get faster: the differences of 1 to 1.5% there are about as large as the differences between two runs of the same version. The gain grows with the length of the chat.
+
+<details>
+<summary>Each round, and how we measured</summary>
+
+| Tokens per second | 27 December, round 1 | round 2 | This version, round 1 | round 2 |
+|---|---:|---:|---:|---:|
+| Writing after 156,255 tokens | 70.8 | 70.0 | 78.3 | 80.6 |
+| Reading 156,255 tokens | 1,856 | 1,819 | 2,031 | 2,012 |
+| Writing after 102,660 tokens | 76.3 | 76.6 | 78.2 | 78.8 |
+| Reading 102,660 tokens | 2,142 | 2,103 | 2,137 | 2,174 |
+| Writing, short chat | 90.4 | 91.6 | 91.4 | 89.5 |
+| Writing, 4 short chats, all together | 143.1 | 143.6 | 139.8 | 142.5 |
+
+- Measured on our live server, with the same warm-up before every round. A measurement was done again if somebody else used the server during it. One round of this version came before the two older ones and one after, and its 156,255-token measurements both came after.
+- **Long chats:** C++ source code with a question, temperature 0. Every prompt was new to the server, so nothing came from a cache. Each round has one reading and three answers of 250 tokens.
+- **Short chat:** two everyday questions, three times each per round, answers of 400 tokens, temperature 1.0. That is the model's normal setting. The tables below use temperature 0, so do not compare them with these rows.
+- **4 short chats:** four questions at the same moment, three times per round, answers of up to 400 tokens, temperature 1.0. This includes the wait for the first word, so it is lower than in the tables below.
+- About 55% of the words that were guessed ahead in the short chats were right, in both versions.
+- At temperature 0, the two short test answers were word for word the same in both versions. In a separate check on the card, the old and the new search chose the same places in all 56 cases, from 17,000 to 262,000 tokens.
+</details>
+
+### All sizes, 27 December
+
+The tables below were measured on our computer on 27 December 2026 with the version before this one. **Reading** (prefill) is how fast the model takes in your prompt. **Writing** (decode) is how fast it answers, counted from the first word to the last. Writing is always the speed of **each chat**, never the total of all chats.
 
 ### Short chats
 
@@ -226,6 +263,7 @@ To add your computer to the table, open a [hardware report](../../issues/new?tem
 - **Both cards read prompts.** They work at the same time, and copies for the next part run while the current part is worked out.
 - **Prompts that arrive together are read together.** The engine waits about 0.02 seconds for more prompts, then reads up to four in one pass.
 - **Idle chats on the disk** (off by default). Exact copies, written in the background by the slow processor cores, with a checksum that finds damaged files. The idea is from Strata pull request 10580; the code is new, for several chats at once and for chats with pictures.
+- **Faster search in long chats.** For each new word, the model picks 2,048 earlier places to look at. That search now runs in parallel on the card, and gives the same places. It starts to matter above about 40,000 tokens.
 - **Less RAM.** The word table (0.8 GiB) is read from the model file instead of being kept in RAM.
 - **Better use of the processor.** Each helper thread gets a fast core of its own, reads further ahead, and the experts' RAM uses 2 MB pages.
 - **Pictures.** Up to four pictures are worked out at once on the first card, with half-precision numbers.
@@ -250,7 +288,7 @@ Fixed on 26 December 2026:
 ## Limits
 
 - Four busy chats are each much slower than one chat alone. A fifth chat waits for a free place.
-- We tested prompts of up to about 118,000 tokens, not the full 262,144. Long chats take card memory away from the experts, so they are slower. If several very long chats do not fit on the card together, one waits.
+- We tested prompts of up to about 156,000 tokens, not the full 262,144. Long chats take card memory away from the experts, so they are slower. If several very long chats do not fit on the card together, one waits.
 - Pictures need at least two places for chats (`CHATS=2` or more). The faster picture maths is slightly less exact: in a full-screen screenshot, 9 of 1,705 parts changed noticeably. `NCX_EYES_F32=1` uses the exact, slower maths.
 - Prompts that are read together can get slightly different wording than when they are read alone, because the sums are rounded differently. `NCX_GATHER_MS=0` turns off the waiting, but prompts can still share a pass.
 - `NCX_HALF` works only with this kind of 4-bit file (MXFP4 experts) and two cards.
@@ -260,6 +298,7 @@ Fixed on 26 December 2026:
 The patch also contains experiments that are off by default:
 
 - `FAVOUR=1` slightly prefers experts already on a card. It can change answers, and we have not measured it with this version.
+- `NCX_DRAW=1` draws the guessed words by chance instead of always taking the likeliest one, also with several chats at once. It does not change which answers are likely. It gave no clear gain for us.
 - `NCX_PREFETCH` copies experts early. It was slower for us in an older version.
 - `NCX_DFLASH2` guesses words ahead with a separate model file. None of its guesses were right in our test, so do not use it yet.
 - `NCX_READ_SUPER=24576` reads long prompts in bigger pieces. Reading was 2 to 10% faster for us, but writing looked 3 to 5% slower in one run.
@@ -281,9 +320,13 @@ The patch also includes work from these Strata pull requests:
 | [11343](https://github.com/Niko1221/Strata/pull/11343) | sankerXD | guessing words ahead with two cards |
 | [11597](https://github.com/Niko1221/Strata/pull/11597) and [11598](https://github.com/Niko1221/Strata/pull/11598) | ShualYearot | faster prompt reading |
 | [11038](https://github.com/Niko1221/Strata/pull/11038), changed for 4-bit chats | brandostrong | faster attention while reading |
+| [11444](https://github.com/Niko1221/Strata/pull/11444) | MEsfits | faster search while reading long prompts |
+| [11838](https://github.com/Niko1221/Strata/pull/11838), extended to several chats | abenzerps | drawing the guessed words (off by default) |
 | [10580](https://github.com/Niko1221/Strata/pull/10580) | brandostrong | the idea and file layout for chats on the disk |
 | [11523](https://github.com/Niko1221/Strata/pull/11523) | alcantaraw | favouring (off by default) |
 | [10662](https://github.com/Niko1221/Strata/pull/10662) | oberdfr | the DFlash-2 guesser (off by default) |
+
+The parallel search while writing (`ncx_topk_par.cuh`) comes from a newer version of Strata itself. We connected it to the mode with several chats.
 
 The model is by [Mistral](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview). The [Unbound version](https://huggingface.co/nokeepai/Mistral-5-Nano-95B-A7B-Unbound-GGUF), changed to refuse less, is by nokeepai. It has its own licence, which `download.sh` saves beside it. No model files are in this repository.
 

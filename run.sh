@@ -27,7 +27,7 @@ json.dump({"arch": "nemochonk", "exe": e["ROOT"] + "/bin/strata-nemochonk", "cwd
            "tokenizer": e["D"] + "/tokenizer-serve", "reasoning_effort": e["EFFORT"], "undeclared_tool_calls": "call", "args": args}, open("build/run.json", "w"), indent=1)
 # what report.py may repeat: numbers only, no folders
 json.dump({"chats": int(e["CHATS"]), "context": int(e["CTX"]), "kv": e["KV"], "tmax": int(e["TMAX"]), "ram_gib": float(e["RAM_GIB"]), "favouring": int(e["FAVOUR"]), "pictures": int(bool(e["EYES"])), "save_chats_gb": float(e["SAVE_CHATS_GB"]),
-           **{k[4:].lower(): e[k] for k in ("NCX_HALF", "NCX_WHOLE", "NCX_W1_CPU", "NCX_W2_CPU", "NCX_FOLLOW", "NCX_HEAD2", "NCX_HEAD_RAM", "NCX_CORES", "NCX_W1_AHEAD", "NCX_RAM_HUGE", "NCX_EMB_FILE")}}, open("build/settings.json", "w"))
+           **{k[4:].lower(): e[k] for k in ("NCX_HALF", "NCX_WHOLE", "NCX_W1_CPU", "NCX_W2_CPU", "NCX_FOLLOW", "NCX_HEAD2", "NCX_HEAD_RAM", "NCX_CORES", "NCX_W1_AHEAD", "NCX_RAM_HUGE", "NCX_EMB_FILE", "NCX_TOPK_PAR", "NCX_TOPK_NT", "NCX_IDX_TILE")}}, open("build/settings.json", "w"))
 P
 cd build/strata/terminal
 exec "$ROOT/.venv/bin/python" serve/server.py --engine strata --config "$ROOT/build/run.json" --host "$HOST" --port "$PORT" --tokenizer "$D/tokenizer-serve" --no-api-key
