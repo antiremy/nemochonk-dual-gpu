@@ -129,6 +129,24 @@ Our computer runs Linux with NVIDIA driver 595.112 and CUDA 13.1. To add yours, 
 sudo apt install build-essential cmake ninja-build python3-venv curl patch
 ```
 
+## The model files (quant)
+
+We use the **MXFP4_MOE** quant of Mistral 5 Nano 95B-A7B Unbound, made by nokeepai: **[download it from Hugging Face](https://huggingface.co/nokeepai/Mistral-5-Nano-95B-A7B-Unbound-GGUF/tree/main/MXFP4_MOE)**.
+
+`./download.sh` gets everything below and checks each file, so you do not need the links. They are here if you want to download by hand:
+
+| File | Size | What it is |
+|---|---:|---|
+| [Mistral-5-Nano-95B-A7B-Unbound-MXFP4_MOE-00001-of-00002.gguf](https://huggingface.co/nokeepai/Mistral-5-Nano-95B-A7B-Unbound-GGUF/resolve/main/MXFP4_MOE/Mistral-5-Nano-95B-A7B-Unbound-MXFP4_MOE-00001-of-00002.gguf) | 44.93 GB | the model, part 1 |
+| [Mistral-5-Nano-95B-A7B-Unbound-MXFP4_MOE-00002-of-00002.gguf](https://huggingface.co/nokeepai/Mistral-5-Nano-95B-A7B-Unbound-GGUF/resolve/main/MXFP4_MOE/Mistral-5-Nano-95B-A7B-Unbound-MXFP4_MOE-00002-of-00002.gguf) | 8.45 GB | the model, part 2 |
+| [NemoChonk-Nano-95B-A7B-DMTP5.strata](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata/resolve/main/NemoChonk-Nano-95B-A7B-DMTP5.strata) | 1.08 GB | guesses words ahead, which makes writing faster |
+| [mmproj-Q8_0.gguf](https://huggingface.co/nokeepai/Mistral-5-Nano-95B-A7B-Unbound-GGUF/resolve/main/mmproj-Q8_0.gguf) | 1.83 GB | reads pictures (optional) |
+
+- **What is in the quant:** by nokeepai's description, the experts keep the 4-bit MXFP4 numbers Mistral released, bit for bit, so they are not rounded a second time. The other layers are 8-bit (Q8_0), and a few small, sensitive ones are 16-bit (BF16).
+- **Other quants on that page** (Q3_K_M, Q2_K, IQ2_M, IQ2_XXS) are smaller, but we have not tested them. `NCX_HALF`, which our speeds use, needs the MXFP4 experts.
+- **If you download by hand,** put the files in the `model` folder and then run `./download.sh`. It checks them and gets only what is missing, such as the tokenizer.
+- **Checked on 28 December 2026:** the files on Hugging Face are still the ones `download.sh` expects.
+
 ## Run it
 
 ```bash
