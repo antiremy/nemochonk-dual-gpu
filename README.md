@@ -152,7 +152,37 @@ These are our own labels, in tokens per second:
 
 The 4-chat number here also includes the wait for the first word, as `report.py` counts it. That is why it is lower than in the tables above.
 
-Our computer runs Linux with NVIDIA driver 595.112 and CUDA 13.1. To add yours, see [Report your hardware](#report-your-hardware).
+To add yours, see [Report your hardware](#report-your-hardware).
+
+### Our computer in detail
+
+All the numbers on this page come from this computer.
+
+| Part | What we use |
+|---|---|
+| Motherboard | ASUS PRIME B660M-A D4 (Intel B660, DDR4) |
+| Processor | Intel Core i7-12700, 12 cores (8 fast and 4 slow), 20 threads |
+| RAM | 64 GB: 4 × 16 GB Corsair Vengeance LPX DDR4 (CMK16GX4M1E3200C16), running at 3,200 MT/s |
+| RAM channels | 2, with two sticks on each. In theory 51.2 GB/s |
+| Cards | 2 × NVIDIA RTX 3060 12 GB |
+| Card power limit | 170 W each, the standard limit |
+| Card power draw at rest | 18 to 20 W each, with the model loaded and nobody chatting |
+| Card clocks | Overclocked: memory offset +1500, core offset +100 |
+| Software | Linux, NVIDIA driver 595.112, CUDA 13.1 |
+
+How the cards are plugged in:
+
+| | First card | Second card |
+|---|---|---|
+| Slot name on the board | `PCIEX16(G4)` | `PCIEX16(G3)_3` |
+| Lanes and speed in use | **PCIe 4.0 x16** | **PCIe 3.0 x4** |
+| Connected to | The processor directly | The B660 chipset |
+| Speed in theory, each way | 31.5 GB/s | 3.9 GB/s |
+| Work | Main part of the model, chat memory, the busiest experts | More experts, and part of the work for reading and writing |
+
+- The second slot is as long as an x16 slot but has only 4 lanes. The card itself could use PCIe 4.0 x16.
+- There is no direct link between the cards. What they send each other goes through RAM.
+- The engine measured 24.7 GB/s from RAM to the first card.
 
 ## What you need
 
