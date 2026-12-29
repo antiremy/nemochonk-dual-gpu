@@ -37,5 +37,8 @@ export NCX_FOLLOW="${NCX_FOLLOW:-12}"                         # the second card'
 export NCX_TOPK_PAR="${NCX_TOPK_PAR:-1}"                      # long chats: the search for the 2,048 earlier places to look at runs in parallel while writing. Same result, less time. 0 = the older way
 export NCX_TOPK_NT="${NCX_TOPK_NT:-1024}"                     # the same search while reading: threads per row (0 = the older way)
 export NCX_IDX_TILE="${NCX_IDX_TILE:-32}"                     # rows that are scored together for that search
+export NCX_POOL_HYST="${NCX_POOL_HYST:-0}"                    # long chats: after a growing chat borrows VRAM from the experts, wait until this many MB more are free before the experts are mapped back. 0 = back at once, the older way. 512 is worth a try when long chats go in bursts of the same experts.
+export NCX_W_E_CORES="${NCX_W_E_CORES:-0}"                    # processors with fast and slow cores: this many helpers on the slow cores multiply the second halves that are in RAM (with NCX_W2_CPU). 0 = off.
+export NCX_NO_GRAPH="${NCX_NO_GRAPH:-0}"                      # 1: the engine works without the captured graphs (both cards), and the second card also without the mailbox. To tell a graph freeze from a broken mailbox. 0 = graphs on.
 export NCX_MTP_HOT_EXPERTS="${NCX_MTP_HOT_EXPERTS:-512}" NCX_MTP_TOPK="${NCX_MTP_TOPK:-10}"
 export NEMO_TIME_SLOTS="${NEMO_TIME_SLOTS:-0}"                # the older way, chats taking turns. Only for CHATS=1.

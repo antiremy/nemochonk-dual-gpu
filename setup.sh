@@ -29,6 +29,7 @@ echo "$SHA  build/strata.tar.gz" | sha256sum -c --quiet || stop "the source does
 rm -rf build/strata && mkdir build/strata
 tar -xzf build/strata.tar.gz -C build/strata --strip-components=1
 patch -s -p1 -d build/strata < patches/nemochonk-dual-gpu.patch
+patch -s -p1 -d build/strata < patches/nemochonk-dual-gpu-perf.patch
 echo "Patch added."
 
 say "Building the engine"

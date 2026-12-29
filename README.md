@@ -315,6 +315,10 @@ The model's weights and their 4-bit format are not changed. Changing `KV` or `TM
 
 If you installed an earlier copy, run `git pull`, then `./setup.sh` and `./download.sh` again. Only the missing files are downloaded.
 
+Fixed on 29 December 2026:
+
+- **Freeze when the second card started its graphs.** When one word guesses several ahead, the same expert can be needed by several rows at once, and the search that merges them keeps a small work memory on the card. The first word with several guesses asked for it while a graph was being captured, and the capture waited forever. The memory is now asked for before any capture, on both cards. This follows Strata issues 11534 and 11547. `NCX_NO_GRAPH=1` starts the engine without graphs, to tell a graph freeze from a broken mailbox; `NCX_NO_GRAPH=0` means the same as leaving it out.
+
 Fixed on 26 December 2026:
 
 - **Wrong words in a single chat.** When one chat was running alone at a normal temperature, the engine could pick a word from the wrong row of scores. Several chats at once, and temperature 0, were not affected.
@@ -338,6 +342,8 @@ The patch also contains experiments that are off by default:
 - `NCX_DFLASH2` guesses words ahead with a separate model file. None of its guesses were right in our test, so do not use it yet.
 - `NCX_READ_SUPER=24576` reads long prompts in bigger pieces. Reading was 2 to 10% faster for us, but writing looked 3 to 5% slower in one run.
 - `NCX_HEAT_OUT` and `NCX_HEAT_IN` count which experts are used and place them by that count.
+- `NCX_POOL_HYST=512` waits for 512 MB more free card memory before the experts come back after a long chat borrowed room from them. A chat that grows step by step takes the room again at once, and every round copies the same experts over the bus. We have not measured it yet; watch for `[kv] elastic pool shrink` and `restore` lines close together.
+- `NCX_W_E_CORES=4` puts four more helpers for the second halves on the slow cores of a processor with fast and slow cores. They only take work the fast cores left, and never the first halves that the others wait for. We have not measured it yet.
 - `NEMO_TIME_SLOTS` is the older way, where chats take turns. It needs `CHATS=1`.
 
 ## Credits

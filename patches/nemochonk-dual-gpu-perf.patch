@@ -1,0 +1,199 @@
+--- a/engine/src/nemochonk/ncx/ncx_cpu_w2x.inc
++++ b/engine/src/nemochonk/ncx/ncx_cpu_w2x.inc
+@@ -46,6 +46,26 @@
+     }
+     return false;
+ }
++// The slow (atom) cores of a hybrid processor, for NCX_W_E_CORES. Empty when the system does not name them.
++std::vector<int> atom_cores() {
++    std::vector<int> r;
++#if defined(__linux__)
++    std::string s;
++    if (std::FILE* o = std::fopen("/sys/devices/cpu_atom/cpus", "r")) { char b[256]; if (std::fgets(b, sizeof b, o)) s = b; std::fclose(o); }
++    size_t p = 0;
++    while (p < s.size()) {
++        int a = -1, b = -1;
++        const int k = std::sscanf(s.c_str() + p, "%d-%d", &a, &b);
++        if (k < 1 || a < 0) break;
++        if (k == 1) b = a;
++        for (int c = a; c <= b && (int)r.size() < 32; ++c) r.push_back(c);
++        const size_t q = s.find(',', p);
++        if (q == std::string::npos) break;
++        p = q + 1;
++    }
++#endif
++    return r;
++}
+ }  // namespace
+ 
+ __attribute__((target("avx2,fma"))) void w2_rows(const uint8_t* sc, const uint8_t* cols, const uint8_t* aq, const float* asc, float* y) {
+@@ -159,11 +179,11 @@
+     alignas(64) std::atomic<int> inside{0};
+     alignas(64) std::atomic<uint32_t> gen{0};
+     std::atomic<bool> open{false}, stop{false};
+-    void work() {
++    void work(const bool take_pieces = true) {
+         const uint32_t c = call;
+         const int n = total, np = pieces;
+         for (;;) {
+-            if (piece.load(std::memory_order_relaxed) < np) {
++            if (take_pieces && piece.load(std::memory_order_relaxed) < np) {
+                 const int k = piece.fetch_add(1, std::memory_order_acq_rel);
+                 if (k < np) {
+                     const int u = k / ITEMS, r = (k % ITEMS) * ITEM_ROWS;
+@@ -204,6 +224,28 @@
+             inside.fetch_add(1, std::memory_order_seq_cst);
+             if (open.load(std::memory_order_seq_cst)) work();
+             inside.fetch_sub(1, std::memory_order_seq_cst);
++        }
++    }
++    // A helper on a slow core of a hybrid processor (NCX_W_E_CORES): it waits a little before every look, takes whole second matrices only,
++    // and never the first-matrix pieces, so a fast core that is merely busy still wins the race and no slow core sits on the gated path.
++    void loop_ecore() {
++        uint32_t seen = 0;
++        static const long delay_ns = std::getenv("NCX_W_E_DELAY_NS") ? std::max(0L, std::atol(std::getenv("NCX_W_E_DELAY_NS"))) : 30000;
++        for (;;) {
++            const auto a = Clock::now();
++            for (int i = 1; gen.load(std::memory_order_acquire) == seen; ++i) {
++                if (stop.load(std::memory_order_relaxed)) return;
++                _mm_pause();
++                if ((i & 255) == 0 && Clock::now() - a > std::chrono::microseconds(spin_us)) gen.wait(seen, std::memory_order_acquire);
++            }
++            seen = gen.load(std::memory_order_acquire);
++            if (stop.load(std::memory_order_relaxed)) return;
++            if (open.load(std::memory_order_seq_cst)) {
++                for (long d = delay_ns; d > 0; d -= 200) _mm_pause();  // a rough wait of about delay_ns, before inside: the next submit must not wait for a helper that has not looked yet
++                inside.fetch_add(1, std::memory_order_seq_cst);
++                if (open.load(std::memory_order_seq_cst)) work(false);  // the round may have ended while we waited
++                inside.fetch_sub(1, std::memory_order_seq_cst);
++            }
+         }
+     }
+ };
+@@ -215,6 +257,18 @@
+     const auto cores = fast_cores();
+     for (int i = 0; i < threads; ++i) p_->th.emplace_back([this, i, cores] { if (i < (int)cores.size()) run_on({cores[(size_t)i].first}); p_->loop(); });
+     if (!cores.empty()) { std::vector<int> o; for (const auto& c : cores) o.push_back(c.second); run_on(o); }  // the caller launches the kernels: a fast core as well, beside a worker
++    // NCX_W_E_CORES=N: N helpers pinned to the slow cores of a hybrid processor, see loop_ecore. The bit-exactness check of NCX_W2_CPU covers them.
++#if defined(__linux__)  // the slow cores are named through sysfs, and only Linux splits them from the fast ones
++    if (const char* v = std::getenv("NCX_W_E_CORES"); v && std::atoi(v) > 0) {
++        if (p_->rows == rows_vnni) std::fprintf(stderr, "[ncx] NCX_W_E_CORES: off, the VNNI rows may not run on the slow cores\n");
++        else {
++            const auto atoms = atom_cores();
++            const int ec = std::min(std::atoi(v), (int)atoms.size());
++            for (int i = 0; i < ec; ++i) p_->th.emplace_back([this, i, atoms] { run_on({atoms[(size_t)i]}); p_->loop_ecore(); });
++            if (ec > 0) std::fprintf(stderr, "[ncx] NCX_W_E_CORES: %d helpers on the slow cores\n", ec);
++        }
++    }
++#endif
+ }
+ W2Pool::~W2Pool() {
+     p_->stop.store(true);
+--- a/engine/src/nemochonk/ncx/ncx_iq_experts.cuh
++++ b/engine/src/nemochonk/ncx/ncx_iq_experts.cuh
+@@ -19,12 +19,16 @@
+ };
+ static VerifyBuf g_vb[16];
+ 
+-inline VerifyBuf* ensure_vbuf() {
++inline VerifyBuf* ensure_vbuf(cudaStream_t st = nullptr) {
+     int dev = 0;
+     if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
+     dev &= 15;
+     VerifyBuf& v = g_vb[dev];
+     if (v.ready) return &v;
++    if (st != nullptr) {  // a cudaMalloc inside a stream capture freezes the peer graphs (#11534 / #11547): the scratch must exist before the capture
++        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++        if (cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return nullptr;
++    }
+     if (cudaMalloc(&v.it_exp, MAX_VP * sizeof(int)) != cudaSuccess ||
+         cudaMalloc(&v.it_cnt, MAX_VP * sizeof(int)) != cudaSuccess ||
+         cudaMalloc(&v.it_p,   MAX_VP * 4 * sizeof(int)) != cudaSuccess ||
+@@ -1186,7 +1190,7 @@
+     // 2. Speculative verify (T = 2..8): zero-sync on-device expert deduplication (100% bit-exact with T=1!)
+     static const int dedup_env = std::getenv("NCX_IQ_DEDUP") ? std::atoi(std::getenv("NCX_IQ_DEDUP")) : 1;
+     if (dedup_env != 0 && g_cur_T >= 2 && g_cur_T <= 8 && np >= 2 && np <= MAX_VP) {
+-        if (VerifyBuf* vb = ensure_vbuf()) {
++        if (VerifyBuf* vb = ensure_vbuf(st)) {
+             k_group_verify_iq<<<1, 32, 0, st>>>(tab, d_ids, d_pairs, np, vb->it_exp, vb->it_cnt, vb->it_p, vb->n_it);
+             if (g_expert_mode != 2) {
+                 k_iq_w1_dedup<<<dim3(4096 / 64, np), 256, 0, st>>>(tab, vb->it_exp, vb->it_cnt, vb->it_p, vb->n_it, sc.z, K10, clamp_scale, sc.aq);
+--- a/engine/src/nemochonk/ncx/ncx_kernels.cu
++++ b/engine/src/nemochonk/ncx/ncx_kernels.cu
+@@ -748,8 +748,10 @@
+ int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st) {
+     return hipiq::launch_repack_iq_to_r4(src_code, src, dst, total_blocks, st);
+ }
++void prealloc_verify_scratch() {}
+ #else
+ #include "ncx_iq_experts.cuh"
++void prealloc_verify_scratch() { (void)iqexp::ensure_vbuf(); }
+ #endif
+ 
+ // Dedicated cleanroom GSQ-RCO IQ* / Q4_K / Q8_0 FP32 fallback (used only when sc.aq == nullptr or NCX_IQ_FP32=1)
+--- a/engine/src/nemochonk/ncx/ncx_kernels.hpp
++++ b/engine/src/nemochonk/ncx/ncx_kernels.hpp
+@@ -283,6 +283,7 @@
+ 
+ // GSQ-RCO GGUF IQ* / Q4_K / Q8_0 / R4 kernels
+ void set_gguf_iq_experts(bool on);
++void prealloc_verify_scratch();  // allocate the verify dedup scratch of the current device before any stream capture (#11534 / #11547)
+ #if defined(STRATA_USE_HIP)
+ void set_gguf_iq_layer_codes(int c1, int c2);
+ int hip_r4_code_for_iq(int code);
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -839,7 +839,7 @@
+     int logit_rows = 0;
+ 
+     // ---- optional per-phase GPU timing (NCX_PROF=1): intervals between event marks attributed to the tag of the later mark
+-    bool use_graph = std::getenv("NCX_NO_GRAPH") == nullptr;
++    bool use_graph = !(std::getenv("NCX_NO_GRAPH") && std::atoi(std::getenv("NCX_NO_GRAPH")));  // =1 turns the graphs off; =0 keeps them, so a settings file may export 0
+     bool use_fused = std::getenv("NCX_NO_FUSED") == nullptr;
+     bool use_pp = false;  // sp-pp-trunk: INT8 tensor-core prefill GEMM for the S8_K trunk (M >= 9 rows); NCX_PP_TRUNK=0 = the dequant + cuBLAS path
+     bool use_pp_dp4a = false, pp_dp4a_x16 = true;
+@@ -3747,10 +3747,13 @@
+     size_t goal = pool_arena.reserved_bytes();
+     if (seats_on) {  // leave the room the running conversations grow into
+         const size_t keep = 160ull << 20;
++        // NCX_POOL_HYST=MB: after a shrink for a growing chat, wait for this much more free VRAM before mapping the hot slots back.
++        // A chat that grows step by step takes the room again at once; without the band the pool oscillates, and every round copies the evicted experts back over the bus.
++        static const size_t hyst = (size_t)(std::getenv("NCX_POOL_HYST") ? std::max(0, std::atoi(std::getenv("NCX_POOL_HYST"))) : 0) << 20;
+         size_t fb = 0, tb = 0;
+         ncx_mem_info(&fb, &tb);
+-        if (fb < keep + (32ull << 20)) return;
+-        goal = std::min(goal, pool_arena.mapped_bytes() + (fb - keep));
++        if (fb < keep + (32ull << 20) + hyst) return;
++        goal = std::min(goal, pool_arena.mapped_bytes() + (fb - keep - hyst));
+     }
+     const size_t mapped = pool_arena.grow_to(goal);
+     int nh = tier.nhot_active;
+--- a/engine/src/nemochonk/ncx/ncx_peer.cu
++++ b/engine/src/nemochonk/ncx/ncx_peer.cu
+@@ -423,12 +423,18 @@
+         PCK(cudaHostAlloc((void**)&h_disp_, sz_ids_ + sz_lat_, cudaHostAllocPortable));
+         PCK(cudaHostAlloc((void**)&h_ret_, sz_y_, cudaHostAllocPortable));
+     }
++    // The verify dedup scratch of both cards must exist before the first stream capture, or the capture freezes (#11534 / #11547).
++    PCK(cudaSetDevice(dev1));
++    prealloc_verify_scratch();
++    PCK(cudaSetDevice(dev0));
++    prealloc_verify_scratch();
+     // direct-mode mailbox (pinned, mapped, visible to both cards) and the per-card call counters
+     direct_ = !pool;  // pool classification synchronizes the host, so default off for pool; NCX_PEER_POOL_DIRECT=1 opts in
+     if (pool) {
+         if (const char* v = std::getenv("NCX_PEER_POOL_DIRECT")) if (std::atoi(v) != 0) direct_ = true;
+     }
+     if (const char* v = std::getenv("NCX_PEER_DIRECT")) if (!std::atoi(v)) direct_ = false;
++    if (const char* v = std::getenv("NCX_NO_GRAPH")) if (std::atoi(v)) direct_ = false;  // run without the peer graphs and the mailbox, to tell a graph freeze from a mailbox fault
+     if (tmax < kDirectMaxT) direct_ = false;
+     timing_ = std::getenv("NCX_PEER_TIME") != nullptr;
+     if (direct_) {
+@@ -452,6 +458,7 @@
+     PCK_FATAL(cudaHostGetDevicePointer((void**)&mb1, mb_, 0));
+     cudaGraphExec_t ge = (cudaGraphExec_t)gexec1_[T];
+     if (!ge) {
++        prealloc_verify_scratch();  // no cudaMalloc may enter the capture (#11534 / #11547)
+         cudaGraph_t gr = nullptr;
+         PCK_FATAL(cudaStreamBeginCapture(s1_, cudaStreamCaptureModeThreadLocal));
+         std::vector<std::pair<int, int>> steps = gsteps_;
