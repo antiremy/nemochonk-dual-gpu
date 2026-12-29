@@ -168,9 +168,207 @@
      }
      const size_t mapped = pool_arena.grow_to(goal);
      int nh = tier.nhot_active;
+@@ -5310,8 +5313,16 @@
+         const int m = (int)missing.size(), c = std::max(0, std::min({m, ncx::W2_UNITS, (int)(((m + left) * w12_us[0] - (double)rows * w12_us[2]) / (w12_us[0] + w12_us[1]) + 0.5)}));
+         w1_missed += m;
+         std::stable_sort(missing.begin(), missing.end(), [&](int a, int b) { return tier.heat[(size_t)(base_g + a)] > tier.heat[(size_t)(base_g + b)]; });
+-        w1_list.assign(missing.end() - c, missing.end());
+-        missing.resize((size_t)(m - c));
++        // an expert that several rows hit costs the CPU once per row, while one copy serves all of them: take the single-row
++        // misses for the CPU first, coldest first, and only then the multi-row ones (they are worth a copy on their own)
++        w1_list.clear();
++        for (int i = m - 1; i >= 0 && (int)w1_list.size() < c; --i)
++            if (by_e[(size_t)missing[i]].size() == 1) { w1_list.push_back(missing[i]); missing[i] = -1; }
++        for (int i = m - 1; i >= 0 && (int)w1_list.size() < c; --i)
++            if (missing[i] >= 0) { w1_list.push_back(missing[i]); missing[i] = -1; }
++        int w = 0;
++        for (int i = 0; i < m; ++i) if (missing[i] >= 0) missing[w++] = missing[i];
++        missing.resize((size_t)w);
+     }
+     if (w1pool && !w2_live && decode_like && phase == 3 && !missing.empty()) {  // the coldest ones to the CPU, as many as it finishes while the others are copied
+         w1_missed += (long)missing.size();
+@@ -6325,7 +6336,7 @@
+             if (dpar) CK(cudaStreamWaitEvent(st, ev_db, 0));
+             else if (!fr && !(dbgp & 16)) bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
+             if (peer) {
+-                peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
++                peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, d_topk_wts, CLAMP, st);  // GPU1 starts now, finish() below joins it
+                 if (defer_pool) run_moe_pool(l, T, 1);
+                 else if (!tier.full) run_moe_pool(l, T);
+                 else peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
 --- a/engine/src/nemochonk/ncx/ncx_peer.cu
 +++ b/engine/src/nemochonk/ncx/ncx_peer.cu
-@@ -423,12 +423,18 @@
+@@ -52,11 +52,12 @@
+ }
+ 
+ // ---- direct mode: mailbox in pinned host memory, flags polled inside kernels ----
+-struct Mailbox {
++struct alignas(16) Mailbox {
+     uint32_t in_flag;  uint32_t pad0[31];   // written by the primary: call number whose inputs are ready
+     uint32_t out_flag; uint32_t pad1[31];   // written by the peer: call number whose rows are ready
+     int32_t ids[8 * 10];
+-    uint16_t lat[8 * 768];
++    float wts[8 * 10];             // NCX_PEER_PRECOMBINE: the routing weights ride along so the peer can multiply its own rows before sending them back
++    uint16_t lat[8 * 768];  // ids, wts and lat are 16-byte aligned: the copies below go over PCIe as uint4, one transaction per 16 B
+     float y[8 * 10 * 768];
+     unsigned long long dbg[64][8];  // NCX_PEER_TIME: globaltimer stamps per call (seq % 64), see the kernels below
+ };
+@@ -65,6 +66,14 @@
+     asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
+     return t;
+ }
++// Volatile 16-byte stores into the mailbox: CUDA does not support volatile-qualified vector types, and a scalarized
++// volatile store is one PCIe transaction per 4 bytes. The PTX v4 store is one 16-byte transaction and compiles.
++__device__ __forceinline__ void st_v4_f32(volatile float4* p, float4 v) {
++    asm volatile("st.volatile.global.v4.f32 [%0], {%1,%2,%3,%4};" ::"l"(reinterpret_cast<float*>(const_cast<volatile float4*>(p))), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
++}
++__device__ __forceinline__ void st_v4_u32(volatile uint4* p, uint4 v) {
++    asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};" ::"l"(reinterpret_cast<unsigned*>(const_cast<volatile uint4*>(p))), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
++}
+ // .acquire / .release need sm_70+ (PTX ISA); Pascal (sm_6x) falls back to volatile accesses + a system fence (nc-vast2)
+ __device__ __forceinline__ uint32_t ld_acq(const uint32_t* p) {
+     uint32_t v;
+@@ -84,13 +93,24 @@
+     asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+ #endif
+ }
+-// primary: publish ids + latent of this call
+-__global__ void k_pm_send(Mailbox* mb, const uint32_t* c0, const int32_t* ids, const uint16_t* lat, int T) {
+-    volatile int32_t* mi = mb->ids;
+-    volatile uint16_t* ml = mb->lat;
++// primary: publish ids + latent of this call. The mailbox is pinned host memory: a 2-byte volatile write is its own
++// PCIe transaction, so the copies are wide (16 B) wherever the length allows. k_pm_recv already read lat 8 bytes a word.
++__global__ void k_pm_send(Mailbox* mb, const uint32_t* c0, const int32_t* ids, const uint16_t* lat, const float* wts, int T) {
++    volatile uint4* mi = reinterpret_cast<volatile uint4*>(mb->ids);
++    volatile uint4* ml = reinterpret_cast<volatile uint4*>(mb->lat);
++    volatile float4* mw = reinterpret_cast<volatile float4*>(mb->wts);
++    const uint4* si = reinterpret_cast<const uint4*>(ids);
++    const uint4* sl = reinterpret_cast<const uint4*>(lat);
++    const float4* sw = reinterpret_cast<const float4*>(wts);
+     const unsigned long long t0 = gtimer();
+-    for (int i = threadIdx.x; i < T * 10; i += blockDim.x) mi[i] = ids[i];
+-    for (int i = threadIdx.x; i < T * 768; i += blockDim.x) ml[i] = lat[i];
++    const int ni = T * 10 / 4, nl = T * 96;  // lat: T*768 uint16 = T*96 of 16 B; ids keep a 1..2 int tail when T is odd
++    for (int i = threadIdx.x; i < ni; i += blockDim.x) st_v4_u32(mi + i, si[i]);
++    for (int i = threadIdx.x; i < nl; i += blockDim.x) st_v4_u32(ml + i, sl[i]);
++    for (int i = threadIdx.x; i < ni; i += blockDim.x) st_v4_f32(mw + i, sw[i]);
++    if (threadIdx.x < T * 10 - ni * 4) {  // the tail keeps volatile scalar stores: the receiver reads these places volatile too
++        *reinterpret_cast<volatile int32_t*>(&mb->ids[ni * 4 + threadIdx.x]) = ids[ni * 4 + threadIdx.x];
++        *reinterpret_cast<volatile float*>(&mb->wts[ni * 4 + threadIdx.x]) = wts[ni * 4 + threadIdx.x];
++    }
+     __syncthreads();
+     if (threadIdx.x == 0) {
+         __threadfence_system();
+@@ -101,7 +121,7 @@
+     }
+ }
+ // peer: wait for the inputs of this call and copy them to local buffers
+-__global__ void k_pm_recv(Mailbox* mb, const uint32_t* c1, int32_t* ids, uint16_t* lat, int T) {
++__global__ void k_pm_recv(Mailbox* mb, const uint32_t* c1, int32_t* ids, uint16_t* lat, float* wts, int T) {
+     __shared__ uint32_t want;
+     if (threadIdx.x == 0) {
+         want = *c1 + 1;
+@@ -124,6 +144,7 @@
+     if (a) ids[i] = va;
+     if (b) lo[i] = vb;
+     if (c) lo[i + 768] = vc;
++    if (threadIdx.x < T * 10) wts[threadIdx.x] = ((const volatile float*)mb->wts)[threadIdx.x];
+     __syncthreads();
+     if (threadIdx.x == 0) mb->dbg[want & 63][6] = gtimer();
+ }
+@@ -131,11 +152,9 @@
+ __global__ void k_pm_store(Mailbox* mb, uint32_t* c1, const ExpDesc* tab, const int32_t* ids, const float* y, int T) {
+     const int p = blockIdx.x;  // one block a pair; the flag follows in its own launch
+     if (tab[ids[p]].base == nullptr) return;
+-    volatile unsigned long long* my = reinterpret_cast<volatile unsigned long long*>(mb->y + (size_t)p * 768);
+-    const unsigned long long* s = reinterpret_cast<const unsigned long long*>(y + (size_t)p * 768);
+-    const unsigned long long a = s[threadIdx.x], b = s[threadIdx.x + 192];
+-    my[threadIdx.x] = a;
+-    my[threadIdx.x + 192] = b;
++    volatile float4* my = reinterpret_cast<volatile float4*>(mb->y + (size_t)p * 768);
++    const float4* s = reinterpret_cast<const float4*>(y + (size_t)p * 768);
++    st_v4_f32(my + threadIdx.x, s[threadIdx.x]);  // 192 threads x 16 B = one 3072 B row
+     __threadfence_system();
+ }
+ __global__ void k_pm_flag(Mailbox* mb, uint32_t* c1) {
+@@ -146,10 +165,12 @@
+     *c1 = w;
+ }
+ // primary: wait for the peer rows of this call, combine in k order exactly like k_expert_combine
+-__global__ void k_pm_combine(Mailbox* mb, const uint32_t* c0, const float* __restrict__ y0, const int32_t* __restrict__ ids,
++__global__ void k_pm_combine(Mailbox* mb, const uint32_t* c0, uint32_t* cnt, const float* __restrict__ y0, const int32_t* __restrict__ ids,
+                              const float* __restrict__ wts, const uint8_t* __restrict__ own1, int K10, __nv_bfloat16* __restrict__ out) {
+     if (threadIdx.x == 0) {
+         const uint32_t want = *c0 + 1;
++        __threadfence();  // the read of c0 must land before the arrival is counted, so the last block may not bump c0 under an earlier one
++        if (atomicAdd(cnt, 1) == gridDim.x - 1) { *cnt = 0; *c0 = want; }  // all blocks have read c0: advance the call counter here, no k_pm_inc launch
+         const unsigned long long ts = gtimer();
+         while (ld_acq(&mb->out_flag) < want) {}
+         __threadfence_system();
+@@ -169,9 +190,53 @@
+     float acc = 0.f;
+     #pragma unroll
+     for (int k = 0; k < 10; ++k) acc = fmaf(o[k] ? u[k] : v[k], w[k], acc);
++    out[(size_t)t * 768 + j] = __float2bfloat16_rn(acc);
++}
++// primary side of NCX_PEER_PRECOMBINE: the primary's own pairs in k order, then the peer's partial row on top.
++__global__ void k_pm_pcombine(Mailbox* mb, const uint32_t* c0, uint32_t* cnt, const float* __restrict__ y0, const int32_t* __restrict__ ids,
++                              const float* __restrict__ wts, const uint8_t* __restrict__ own1, int K10, __nv_bfloat16* __restrict__ out) {
++    if (threadIdx.x == 0) {
++        const uint32_t want = *c0 + 1;
++        __threadfence();
++        if (atomicAdd(cnt, 1) == gridDim.x - 1) { *cnt = 0; *c0 = want; }
++        const unsigned long long ts = gtimer();
++        while (ld_acq(&mb->out_flag) < want) {}
++        __threadfence_system();
++        if (blockIdx.x == 0) { mb->dbg[want & 63][2] = ts; mb->dbg[want & 63][3] = gtimer(); }
++    }
++    __syncthreads();
++    const volatile float* my = mb->y;
++    const int t = blockIdx.x, j = threadIdx.x;
++    float acc = 0.f;
++    #pragma unroll
++    for (int k = 0; k < 10; ++k) {
++        const int p = t * 10 + k;
++        if (!own1[ids[p]]) acc = fmaf(y0[(size_t)p * 768 + j], wts[p], acc);
++    }
++    acc += my[(size_t)t * 768 + j];
+     out[(size_t)t * 768 + j] = __float2bfloat16_rn(acc);
+ }
+ __global__ void k_pm_inc(uint32_t* c) { *c += 1; }
++// NCX_PEER_PRECOMBINE: the peer multiplies its own rows by the routing weights and returns one partial row per token instead
++// of one row per pair: up to a tenth of the traffic on the peer's link. The sum order then differs from the single-GPU k order
++// (the peer's terms are summed on their own), so this is opt-in and not bit-identical to the plain path.
++__global__ void k_pm_pstore(Mailbox* mb, uint32_t* c1, const ExpDesc* tab, const int32_t* ids, const float* y, const float* wts, int T) {
++    const int t = blockIdx.x;
++    const int j = threadIdx.x;  // 192 threads, four columns each
++    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
++    #pragma unroll
++    for (int k = 0; k < 10; ++k) {
++        const int p = t * 10 + k;
++        if (tab[ids[p]].base == nullptr) continue;  // not the peer's pair: the primary computes it from y0
++        const float4 v = reinterpret_cast<const float4*>(y + (size_t)p * 768)[j];
++        const float w = wts[p];
++        a0 = fmaf(v.x, w, a0); a1 = fmaf(v.y, w, a1); a2 = fmaf(v.z, w, a2); a3 = fmaf(v.w, w, a3);
++    }
++    volatile float4* my = reinterpret_cast<volatile float4*>(mb->y) + (size_t)t * 192;
++    const float4 o = make_float4(a0, a1, a2, a3);  // zero when the peer owns nothing: the combine still adds it
++    st_v4_f32(my + j, o);
++    __threadfence_system();
++}
+ 
+ // gdp_peer: the prepared input of a recurrent layer goes out, the k rows come back
+ typedef unsigned long long gull;
+@@ -356,7 +421,7 @@
+     }
+     cudaSetDevice(dev1_);
+     cudaStreamSynchronize(s1_);
+-    cudaFree(d_sec1_); cudaFree(d_tab1_); cudaFree(d_e8p1_); cudaFree(d_ids1_); cudaFree(d_lat1_);
++    cudaFree(d_sec1_); cudaFree(d_tab1_); cudaFree(d_e8p1_); cudaFree(d_ids1_); cudaFree(d_lat1_); cudaFree(d_wts1_);
+     cudaFree(xs1_.zp); cudaFree(xs1_.zh); cudaFree(xs1_.h); cudaFree(xs1_.a); cudaFree(xs1_.y);
+     cudaFree(xs1_.aq); cudaFree(xs1_.as);
+     cudaEventDestroy(ev_out_);
+@@ -423,22 +488,31 @@
          PCK(cudaHostAlloc((void**)&h_disp_, sz_ids_ + sz_lat_, cudaHostAllocPortable));
          PCK(cudaHostAlloc((void**)&h_ret_, sz_y_, cudaHostAllocPortable));
      }
@@ -186,10 +384,25 @@
      }
      if (const char* v = std::getenv("NCX_PEER_DIRECT")) if (!std::atoi(v)) direct_ = false;
 +    if (const char* v = std::getenv("NCX_NO_GRAPH")) if (std::atoi(v)) direct_ = false;  // run without the peer graphs and the mailbox, to tell a graph freeze from a mailbox fault
++    if (const char* v = std::getenv("NCX_PEER_PRECOMBINE")) precombine_ = std::atoi(v) != 0;  // the peer returns one partial row per token, not one per pair (not bit-identical)
      if (tmax < kDirectMaxT) direct_ = false;
      timing_ = std::getenv("NCX_PEER_TIME") != nullptr;
      if (direct_) {
-@@ -452,6 +458,7 @@
+         PCK(cudaHostAlloc(&mb_, sizeof(Mailbox), cudaHostAllocPortable | cudaHostAllocMapped));
+         std::memset(mb_, 0, sizeof(Mailbox));
+-        PCK(cudaMalloc(&d_c0_, 4));
+-        PCK(cudaMemset(d_c0_, 0, 4));
++        PCK(cudaMalloc(&d_c0_, 8));
++        PCK(cudaMemset(d_c0_, 0, 8));
++        d_cnt0_ = d_c0_ + 1;  // the combine kernel's block-arrival counter, next to the call counter
+         PCK(cudaSetDevice(dev1));
+         PCK(cudaMalloc(&d_c1_, 4));
+         PCK(cudaMemset(d_c1_, 0, 4));
++        PCK(cudaMalloc(&d_wts1_, 8 * 10 * 4));  // the peer's copy of the routing weights (direct mode only)
+         PCK(cudaSetDevice(dev0));
+     }
+     inited_ = true;
+@@ -452,13 +526,14 @@
      PCK_FATAL(cudaHostGetDevicePointer((void**)&mb1, mb_, 0));
      cudaGraphExec_t ge = (cudaGraphExec_t)gexec1_[T];
      if (!ge) {
@@ -197,3 +410,92 @@
          cudaGraph_t gr = nullptr;
          PCK_FATAL(cudaStreamBeginCapture(s1_, cudaStreamCaptureModeThreadLocal));
          std::vector<std::pair<int, int>> steps = gsteps_;
+         if (steps.empty()) for (int slot = 0; slot < n_moe_; ++slot) steps.emplace_back(-1, slot);
+         for (const auto& step : steps) {
+             const bool both = step.first >= 0 && step.second >= 0;
+-            if (both) k_pm_recv<<<1, 768, 0, s1_>>>(mb1, d_c1_, d_ids1_, (uint16_t*)d_lat1_, T);
++            if (both) k_pm_recv<<<1, 768, 0, s1_>>>(mb1, d_c1_, d_ids1_, (uint16_t*)d_lat1_, d_wts1_, T);
+             if (step.first >= 0) {  // the recurrent rows first: the primary waits for them at once, for the experts only at the end of the block
+                 GMail* g1 = nullptr;
+                 PCK_FATAL(cudaHostGetDevicePointer((void**)&g1, gmb_, 0));
+@@ -469,13 +544,14 @@
+             }
+             if (step.second < 0) continue;
+             const int slot = step.second;
+-            if (!both) k_pm_recv<<<1, 768, 0, s1_>>>(mb1, d_c1_, d_ids1_, (uint16_t*)d_lat1_, T);
++            if (!both) k_pm_recv<<<1, 768, 0, s1_>>>(mb1, d_c1_, d_ids1_, (uint16_t*)d_lat1_, d_wts1_, T);
+             { auto pr_ = g_probe; g_probe = nullptr;  // the engine probe records events on the primary stream
+               launch_expert_prep(d_lat1_, T, xs1_, s1_);
+               set_expert_rows(T);
+               launch_expert_pairs(d_tab1_ + (size_t)slot * n_exp_, d_ids1_, nullptr, T * 10, 10, clamp, d_e8p1_, xs1_, s1_);
+               g_probe = pr_; }
+-            k_pm_store<<<T * 10, 192, 0, s1_>>>(mb1, d_c1_, d_tab1_ + (size_t)slot * n_exp_, d_ids1_, xs1_.y, T);
++            if (precombine_) k_pm_pstore<<<T, 192, 0, s1_>>>(mb1, d_c1_, d_tab1_ + (size_t)slot * n_exp_, d_ids1_, xs1_.y, d_wts1_, T);
++            else k_pm_store<<<T * 10, 192, 0, s1_>>>(mb1, d_c1_, d_tab1_ + (size_t)slot * n_exp_, d_ids1_, xs1_.y, T);
+             k_pm_flag<<<1, 1, 0, s1_>>>(mb1, d_c1_);
+         }
+         PCK_FATAL(cudaStreamEndCapture(s1_, &gr));
+@@ -736,12 +812,12 @@
+     return true;
+ }
+ 
+-void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0) {
++void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, const float* d_wts0, float clamp, cudaStream_t st0) {
+     const size_t nid = (size_t)T * 10 * 4, nlat = (size_t)T * 768 * 2, ny = (size_t)T * 10 * 768 * 4;
+     if (use_direct(T)) {
+         Mailbox* mb0 = nullptr;
+         PCK_FATAL(cudaHostGetDevicePointer((void**)&mb0, mb_, 0));
+-        k_pm_send<<<1, 256, 0, st0>>>(mb0, d_c0_, d_ids0, (const uint16_t*)d_lat0, T);
++        k_pm_send<<<1, 256, 0, st0>>>(mb0, d_c0_, d_ids0, (const uint16_t*)d_lat0, d_wts0, T);
+         if (timing_) { if (!tev_[0][slot]) { cudaEventCreate(&tev_[0][slot]); cudaEventCreate(&tev_[1][slot]); } cudaEventRecord(tev_[0][slot], st0); }
+         return;
+     }
+@@ -797,8 +873,8 @@
+     if (use_direct(T)) {
+         Mailbox* mb0 = nullptr;
+         PCK_FATAL(cudaHostGetDevicePointer((void**)&mb0, mb_, 0));
+-        k_pm_combine<<<T, 768, 0, st0>>>(mb0, d_c0_, xs0.y, d_ids0, d_wts0, d_own1_ + (size_t)slot * n_exp_, 10, d_z_out);
+-        k_pm_inc<<<1, 1, 0, st0>>>(d_c0_);
++        if (precombine_) k_pm_pcombine<<<T, 768, 0, st0>>>(mb0, d_c0_, d_cnt0_, xs0.y, d_ids0, d_wts0, d_own1_ + (size_t)slot * n_exp_, 10, d_z_out);
++        else k_pm_combine<<<T, 768, 0, st0>>>(mb0, d_c0_, d_cnt0_, xs0.y, d_ids0, d_wts0, d_own1_ + (size_t)slot * n_exp_, 10, d_z_out);
+         ++calls_;
+         if (timing_ && tev_[1][slot]) cudaEventRecord(tev_[1][slot], st0);
+         return;
+--- a/engine/src/nemochonk/ncx/ncx_peer.hpp
++++ b/engine/src/nemochonk/ncx/ncx_peer.hpp
+@@ -64,7 +64,7 @@
+ 
+     // ---- per MoE layer (all calls are asynchronous) ----
+     // 1) on st0 after router + down projection: send ids and latent to the peer and start its expert kernels.
+-    void dispatch(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0);
++    void dispatch(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, const float* d_wts0, float clamp, cudaStream_t st0);
+     // 2) on st0: this card's own pairs (the engine passes its scratch / e8p table)
+     void run_local(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, const uint8_t* d_e8p0,
+                    ExpertScratch& xs0, cudaStream_t st0);
+@@ -109,12 +109,14 @@
+     cudaStream_t s1f_ = nullptr;
+     void follow_set(int g, uint8_t* base, cudaStream_t st0);
+     bool upload(const Pack& pack, const PeerPlan& plan, int first_rank, std::string& err);
+-    bool direct_ = true, timing_ = false;
++    bool direct_ = true, timing_ = false, precombine_ = false;
+     cudaEvent_t tev_[2][64] = {}, tev1_[2][64] = {};
+     uint32_t calls_ = 0;          // finished direct calls, as counted on the primary card
+     void* mb_ = nullptr;          // Mailbox in pinned host memory
+     uint32_t* d_c0_ = nullptr;    // per-card call counters
++    uint32_t* d_cnt0_ = nullptr;  // combine's block-arrival counter (device, next to d_c0_)
+     uint32_t* d_c1_ = nullptr;
++    float* d_wts1_ = nullptr;     // the peer's copy of the routing weights (direct mode)
+     std::vector<std::pair<int, int>> gsteps_;
+     std::vector<uint8_t*> gw1_;
+     int gcode_ = 0, gN_ = 0, gK_ = 0;
+--- a/engine/src/nemochonk/ncx/ncx_peer_hip_stub.cpp
++++ b/engine/src/nemochonk/ncx/ncx_peer_hip_stub.cpp
+@@ -29,7 +29,7 @@
+     err = "two-GPU expert parallelism (--peer-device) is not available in the HIP build";
+     return false;
+ }
+-void PeerExperts::dispatch(int, int, const int32_t*, const __nv_bfloat16*, float, cudaStream_t) {}
++void PeerExperts::dispatch(int, int, const int32_t*, const __nv_bfloat16*, const float*, float, cudaStream_t) {}
+ void PeerExperts::run_local(int, int, const int32_t*, const __nv_bfloat16*, float, const uint8_t*, ExpertScratch&, cudaStream_t) {}
+ void PeerExperts::finish(int, int, const int32_t*, const float*, const ExpertScratch&, __nv_bfloat16*, cudaStream_t) {}
+ 

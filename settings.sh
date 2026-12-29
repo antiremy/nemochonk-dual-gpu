@@ -40,5 +40,6 @@ export NCX_IDX_TILE="${NCX_IDX_TILE:-32}"                     # rows that are sc
 export NCX_POOL_HYST="${NCX_POOL_HYST:-0}"                    # long chats: after a growing chat borrows VRAM from the experts, wait until this many MB more are free before the experts are mapped back. 0 = back at once, the older way. 512 is worth a try when long chats go in bursts of the same experts.
 export NCX_W_E_CORES="${NCX_W_E_CORES:-0}"                    # processors with fast and slow cores: this many helpers on the slow cores multiply the second halves that are in RAM (with NCX_W2_CPU). 0 = off.
 export NCX_NO_GRAPH="${NCX_NO_GRAPH:-0}"                      # 1: the engine works without the captured graphs (both cards), and the second card also without the mailbox. To tell a graph freeze from a broken mailbox. 0 = graphs on.
+export NCX_PEER_PRECOMBINE="${NCX_PEER_PRECOMBINE:-0}"        # 1: the second card adds up its own expert rows and sends one row back per word instead of one per expert: up to a tenth of the traffic over its bus. The rows are then summed in another order, so a very close tie can pick a different word. 0 = off, the bit-exact way.
 export NCX_MTP_HOT_EXPERTS="${NCX_MTP_HOT_EXPERTS:-512}" NCX_MTP_TOPK="${NCX_MTP_TOPK:-10}"
 export NEMO_TIME_SLOTS="${NEMO_TIME_SLOTS:-0}"                # the older way, chats taking turns. Only for CHATS=1.

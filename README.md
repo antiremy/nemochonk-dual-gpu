@@ -317,6 +317,9 @@ If you installed an earlier copy, run `git pull`, then `./setup.sh` and `./downl
 
 Fixed on 29 December 2026:
 
+- **The mailbox between the cards moves in 16-byte pieces.** The expert numbers and the hidden state went over as 2-byte writes, one bus trip each; now 16 bytes at a time, like the way back. One small bookkeeping kernel per layer was folded into its neighbour. The same words come out, and the waiting between the two cards is smaller.
+- **Missed experts go to the processor in a better order.** An expert that several words want costs the processor once per word, while one bus copy serves them all. The coldest ones that only one word wants now go to the processor first. The same words come out.
+
 - **Freeze when the second card started its graphs.** When one word guesses several ahead, the same expert can be needed by several rows at once, and the search that merges them keeps a small work memory on the card. The first word with several guesses asked for it while a graph was being captured, and the capture waited forever. The memory is now asked for before any capture, on both cards. This follows Strata issues 11534 and 11547. `NCX_NO_GRAPH=1` starts the engine without graphs, to tell a graph freeze from a broken mailbox; `NCX_NO_GRAPH=0` means the same as leaving it out.
 
 Fixed on 26 December 2026:
@@ -344,6 +347,8 @@ The patch also contains experiments that are off by default:
 - `NCX_HEAT_OUT` and `NCX_HEAT_IN` count which experts are used and place them by that count.
 - `NCX_POOL_HYST=512` waits for 512 MB more free card memory before the experts come back after a long chat borrowed room from them. A chat that grows step by step takes the room again at once, and every round copies the same experts over the bus. We have not measured it yet; watch for `[kv] elastic pool shrink` and `restore` lines close together.
 - `NCX_W_E_CORES=4` puts four more helpers for the second halves on the slow cores of a processor with fast and slow cores. They only take work the fast cores left, and never the first halves that the others wait for. We have not measured it yet.
+- `NCX_PEER_PRECOMBINE=1` makes the second card multiply its expert rows by their routing weights and send one row back per word instead of one row per expert: up to a tenth of the traffic over its bus. The rows are then added in another order, so a very close tie can pick a different word. It pays most when the second card sits on few lanes. Leave it off when you need the same words as a single card.
+- `NCX_W12=72,95,8` tells the engine how long one expert takes over the bus and on the processor (microseconds), to split the missed experts between the two. The default is 95 for the bus; a card on PCIe 4.0 x16 copies one in about 72. Measure before you trust it: the `[seats]` lines in the engine log show ms per step.
 - `NEMO_TIME_SLOTS` is the older way, where chats take turns. It needs `CHATS=1`.
 
 ## Credits
